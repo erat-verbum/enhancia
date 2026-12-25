@@ -1,0 +1,2120 @@
+"""The scheduler state machine. All state mutations happen through this class."""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import shutil
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable
+
+from .actions import Action, ActionResult
+from .config import Config
+from .db import Database
+from .errors import ConflictError, NotFoundError
+from .paths import (
+    WORK_ROOT,
+    is_mkv_name,
+    library_path,
+    normalize_relpath,
+    slugify,
+    source_slug_from_url,
+)
+from .settings import default_settings, normalize_settings
+from .timewindows import Schedule, parse_schedule, schedule_allows
+from .workers import record_error, record_progress, record_state
+from .workerspec import (
+    validate_stage,
+    validate_stages,
+)
+
+TERMINAL_ITEM_STATES = {"completed", "failed", "cancelled"}
+EXECUTING_STAGE_STATES = {
+    "submitting",
+    "reconciling",
+    "running",
+    "suspending",
+    "resuming",
+    "cancelling",
+}
+BUSY_STAGE_STATES = EXECUTING_STAGE_STATES
+PREVIEW_DEFAULT_DURATION = 5.0
+PREVIEW_MAX_DURATION = 30.0
+MAX_BACKOFF = 30.0
+RETRY_BASE = 0.5
+RECONCILE_EMPTY_ATTEMPTS = 5
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def _new_stage_states(count: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "status": "pending",
+            "worker_job_id": None,
+            "percent": 0.0,
+            "eta_seconds": None,
+            "error": None,
+            "started_at": None,
+            "finished_at": None,
+            "retry_at": 0.0,
+            "retry_count": 0,
+            "worker_offline": False,
+            "base_url": None,
+            "block_slot": False,
+            "reconcile_attempts": 0,
+        }
+        for _ in range(count)
+    ]
+
+
+def _backoff(retry_count: int) -> float:
+    return min(MAX_BACKOFF, RETRY_BASE * (2 ** min(retry_count, 6)))
+
+
+@dataclass
+class Engine:
+    db: Database
+    config: Config
+    clock: Callable[[], float] = time.time
+
+    def __post_init__(self) -> None:
+        self._queued_actions: list[Action] = []
+        with self.db.transaction():
+            row = self.db.fetchone("SELECT value FROM settings WHERE key = 'app'")
+            if row is None:
+                self.db.execute(
+                    "INSERT INTO settings(key, value) VALUES ('app', ?)",
+                    (json.dumps(default_settings()),),
+                )
+        self._recover()
+
+    # ------------------------------------------------------------------ clock / settings
+
+    def now(self) -> float:
+        return float(self.clock())
+
+    def get_settings(self) -> dict[str, Any]:
+        row = self.db.fetchone("SELECT value FROM settings WHERE key = 'app'")
+        stored = json.loads(row["value"]) if row else {}
+        merged = default_settings()
+        merged.update(stored)
+        merged["workers"] = {**default_settings()["workers"], **stored.get("workers", {})}
+        return merged
+
+    def update_settings(self, raw: dict[str, Any]) -> dict[str, Any]:
+        settings = normalize_settings(raw)
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO settings(key, value) VALUES ('app', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps(settings),),
+            )
+        return settings
+
+    # ------------------------------------------------------------------ recovery
+
+    def _recover(self) -> None:
+        now = self.now()
+        with self.db.transaction():
+            for session in self.db.fetchall(
+                "SELECT * FROM preview_sessions WHERE clip_status = 'preparing'"
+            ):
+                self.db.execute(
+                    "UPDATE preview_sessions SET clip_status = 'pending' WHERE id = ?",
+                    (session["id"],),
+                )
+            for row in self.db.fetchall("SELECT * FROM items"):
+                item = self._row_to_item(row)
+                changed = False
+                for stage in item["stages_state"]:
+                    stage.setdefault("base_url", None)
+                    stage.setdefault("reconcile_attempts", 0)
+                    stage.setdefault(
+                        "block_slot",
+                        stage["status"]
+                        in ("submitting", "running", "suspending", "resuming", "reconciling", "cancelling"),
+                    )
+                    if stage["status"] in ("submitting", "suspending", "resuming"):
+                        # The worker may already have processed the transition before the crash.
+                        # Verify the actual job state before retrying any transition.
+                        stage["status"] = "reconciling"
+                        stage["retry_at"] = 0.0
+                        stage["worker_offline"] = False
+                        changed = True
+                    elif stage["status"] in ("cancelling", "reconciling"):
+                        stage["retry_at"] = 0.0
+                        stage["worker_offline"] = False
+                        changed = True
+                if changed:
+                    item["updated_at"] = now
+                    self._save_item(item)
+            self._cleanup_orphan_work()
+
+    def _cleanup_orphan_work(self) -> None:
+        work = self._safe_work_path(f"{WORK_ROOT}/work")
+        if work is None or work.is_symlink() or not work.is_dir():
+            return
+        for child in work.iterdir():
+            if child.name in ("sessions", "downloads"):
+                continue
+            if child.is_symlink():
+                child.unlink(missing_ok=True)
+                continue
+            if not child.is_dir():
+                continue
+            row = self.db.fetchone("SELECT status FROM items WHERE id = ?", (child.name,))
+            if row is None or row["status"] in TERMINAL_ITEM_STATES:
+                shutil.rmtree(child, ignore_errors=True)
+        sessions_dir = self._safe_work_path(f"{WORK_ROOT}/work/sessions")
+        if sessions_dir is not None and sessions_dir.is_dir() and not sessions_dir.is_symlink():
+            for child in sessions_dir.iterdir():
+                if child.is_symlink():
+                    child.unlink(missing_ok=True)
+                    continue
+                if not child.is_dir():
+                    continue
+                row = self.db.fetchone("SELECT 1 FROM preview_sessions WHERE id = ?", (child.name,))
+                if row is None:
+                    shutil.rmtree(child, ignore_errors=True)
+        downloads_dir = self._safe_work_path(f"{WORK_ROOT}/work/downloads")
+        if downloads_dir is not None and downloads_dir.is_dir() and not downloads_dir.is_symlink():
+            for child in downloads_dir.iterdir():
+                if child.is_symlink():
+                    child.unlink(missing_ok=True)
+                    continue
+                if not child.is_dir():
+                    continue
+                row = self.db.fetchone(
+                    "SELECT status, download_state FROM items WHERE id = ?", (child.name,)
+                )
+                active_download = row is not None and row["status"] == "downloading" and row[
+                    "download_state"
+                ] in ("pending", "paused")
+                if not active_download:
+                    shutil.rmtree(child, ignore_errors=True)
+
+    # ------------------------------------------------------------------ row helpers
+
+    def _row_to_item(self, row: Any) -> dict[str, Any]:
+        item = dict(row)
+        item["pipeline_snapshot"] = json.loads(item["pipeline_snapshot"])
+        item["stages_state"] = json.loads(item["stages_state"])
+        return item
+
+    def _get_item(self, item_id: str) -> dict[str, Any] | None:
+        row = self.db.fetchone("SELECT * FROM items WHERE id = ?", (item_id,))
+        return self._row_to_item(row) if row else None
+
+    def _insert_item(self, item: dict[str, Any]) -> None:
+        columns = [
+            "id",
+            "kind",
+            "session_id",
+            "label",
+            "source_relpath",
+            "source_url",
+            "queue",
+            "position",
+            "pipeline_slug",
+            "pipeline_snapshot",
+            "output_relpath",
+            "status",
+            "stage_index",
+            "stages_state",
+            "ready_at",
+            "error",
+            "download_state",
+            "download_progress",
+            "download_error",
+            "created_at",
+            "started_at",
+            "finished_at",
+            "updated_at",
+        ]
+        values = []
+        for column in columns:
+            value = item[column]
+            if column == "pipeline_snapshot":
+                value = json.dumps(value)
+            elif column == "stages_state":
+                value = json.dumps(value)
+            values.append(value)
+        self.db.execute(
+            f"INSERT INTO items({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+            values,
+        )
+
+    def _save_item(self, item: dict[str, Any]) -> None:
+        item["updated_at"] = self.now()
+        self.db.execute(
+            """
+            UPDATE items SET
+                label = ?, source_relpath = ?, source_url = ?, queue = ?, position = ?,
+                pipeline_slug = ?, pipeline_snapshot = ?, output_relpath = ?, status = ?,
+                stage_index = ?, stages_state = ?, ready_at = ?, error = ?,
+                download_state = ?, download_progress = ?, download_error = ?,
+                started_at = ?, finished_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                item["label"],
+                item["source_relpath"],
+                item["source_url"],
+                item["queue"],
+                item["position"],
+                item["pipeline_slug"],
+                json.dumps(item["pipeline_snapshot"]),
+                item["output_relpath"],
+                item["status"],
+                item["stage_index"],
+                json.dumps(item["stages_state"]),
+                item["ready_at"],
+                item["error"],
+                item["download_state"],
+                item["download_progress"],
+                item["download_error"],
+                item["started_at"],
+                item["finished_at"],
+                item["updated_at"],
+                item["id"],
+            ),
+        )
+
+    def _pipeline_from_row(self, row: Any) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "slug": row["slug"],
+            "name": row["name"],
+            "stages": json.loads(row["stages"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _require_pipeline(self, pipeline_id: str) -> dict[str, Any]:
+        row = self.db.fetchone("SELECT * FROM pipelines WHERE id = ?", (pipeline_id,))
+        if row is None:
+            raise NotFoundError("pipeline not found")
+        return self._pipeline_from_row(row)
+
+    def _snapshot_from_pipeline(self, pipeline: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "pipeline_id": pipeline["id"],
+            "name": pipeline["name"],
+            "slug": pipeline["slug"],
+            "stages": copy.deepcopy(pipeline["stages"]),
+        }
+
+    # ------------------------------------------------------------------ filesystem helpers
+
+    @staticmethod
+    def work_stage_rel(item_id: str, stage_index: int) -> str:
+        return f"{WORK_ROOT}/work/{item_id}/stage-{stage_index}.mkv"
+
+    @staticmethod
+    def session_clip_rel(session_id: str) -> str:
+        return f"{WORK_ROOT}/work/sessions/{session_id}/input.mkv"
+
+    @staticmethod
+    def download_staging_rel(item_id: str, source_relpath: str) -> str:
+        return f"{WORK_ROOT}/work/downloads/{item_id}/{PurePosixPath(source_relpath).name}"
+
+    def _safe_work_path(self, rel: str) -> Path | None:
+        """Resolve an internal hidden path, rejecting symlink escapes from the library."""
+        try:
+            library_path(self.config.library_dir, rel, allow_hidden=True)
+        except ValueError:
+            return None
+        return self.config.library_dir / rel
+
+    def _ensure_output_parent(self, rel: str, *, allow_hidden: bool = False) -> None:
+        target = library_path(self.config.library_dir, rel, allow_hidden=allow_hidden)
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+    def _remove_tree(self, rel: str, *, allow_hidden: bool = False) -> None:
+        if allow_hidden:
+            target = self._safe_work_path(rel)
+            if target is None:
+                return
+        else:
+            try:
+                library_path(self.config.library_dir, rel)
+            except ValueError:
+                return
+            target = self.config.library_dir / rel
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+        elif target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+
+    def _download_staging_dir(self, item_id: str) -> Path | None:
+        return self._safe_work_path(f"{WORK_ROOT}/work/downloads/{item_id}")
+
+    def _cleanup_item_work(self, item_id: str) -> None:
+        self._remove_tree(f"{WORK_ROOT}/work/{item_id}", allow_hidden=True)
+
+    def _remove_partial_output(self, item: dict[str, Any]) -> None:
+        rel = item.get("output_relpath")
+        if not isinstance(rel, str) or not rel:
+            return
+        try:
+            path = library_path(self.config.library_dir, rel)
+        except ValueError:
+            return
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+        srt_dir = path.with_name(path.stem + "_srts")
+        if srt_dir.is_dir() and not srt_dir.is_symlink():
+            shutil.rmtree(srt_dir, ignore_errors=True)
+
+    def _unique_relpath(self, candidate: str, *, exclude_item_id: str | None = None) -> str:
+        path = PurePosixPath(candidate)
+        parent = str(path.parent) if str(path.parent) != "." else ""
+        stem = path.stem
+        suffix = path.suffix or ".mkv"
+        number = 1
+        while True:
+            name = f"{stem}{suffix}" if number == 1 else f"{stem} ({number}){suffix}"
+            rel = f"{parent}/{name}" if parent else name
+            row = self.db.fetchone(
+                "SELECT 1 FROM items WHERE output_relpath = ? AND id <> ?",
+                (rel, exclude_item_id or ""),
+            )
+            if row is None and not library_path(self.config.library_dir, rel).exists():
+                return rel
+            number += 1
+
+    def _ensure_free_relpath(self, rel: str, *, exclude_item_id: str | None = None) -> None:
+        row = self.db.fetchone(
+            "SELECT 1 FROM items WHERE output_relpath = ? AND id <> ?",
+            (rel, exclude_item_id or ""),
+        )
+        if row is not None or library_path(self.config.library_dir, rel).exists():
+            raise ConflictError(f"output path already in use: {rel}")
+
+    def _unique_download_relpath(self, slug: str, *, exclude_item_id: str | None = None) -> str:
+        stem = slug or "download"
+        number = 1
+        while True:
+            name = f"{stem}.mkv" if number == 1 else f"{stem} ({number}).mkv"
+            rel = f"downloads/{name}"
+            row = self.db.fetchone(
+                "SELECT 1 FROM items WHERE source_relpath = ? AND id <> ? "
+                "AND status NOT IN ('cancelled', 'failed')",
+                (rel, exclude_item_id or ""),
+            )
+            if row is None and not library_path(self.config.library_dir, rel).exists():
+                return rel
+            number += 1
+
+    @staticmethod
+    def _default_output_relpath(pipeline_slug: str, source_relpath: str, output_name: str | None) -> str:
+        if output_name is not None:
+            name = output_name.strip()
+            if (
+                not name
+                or "/" in name
+                or "\\" in name
+                or name in (".", "..")
+                or name.startswith(".")
+                or not name.lower().endswith(".mkv")
+                or "\x00" in name
+            ):
+                raise ValueError("output_name must be a plain filename ending in .mkv")
+            return f"{pipeline_slug}/outputs/{name}"
+        stem = PurePosixPath(source_relpath).stem or "source"
+        return f"{pipeline_slug}/outputs/{stem}.mkv"
+
+    # ------------------------------------------------------------------ pipelines
+
+    def list_pipelines(self) -> list[dict[str, Any]]:
+        return [
+            self._pipeline_from_row(row)
+            for row in self.db.fetchall("SELECT * FROM pipelines ORDER BY created_at, id")
+        ]
+
+    def _unique_pipeline_slug(self, name: str, exclude_id: str | None = None) -> str:
+        base = slugify(name, fallback="pipeline")
+        number = 1
+        while True:
+            slug = base if number == 1 else f"{base}-{number}"
+            live = self.db.fetchone(
+                "SELECT id FROM pipelines WHERE slug = ? AND id <> ?", (slug, exclude_id or "")
+            )
+            historical = self.db.fetchone(
+                "SELECT 1 FROM items WHERE pipeline_slug = ? LIMIT 1", (slug,)
+            )
+            if live is None and historical is None:
+                return slug
+            number += 1
+
+    def create_pipeline(self, name: Any, stages: Any) -> dict[str, Any]:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("pipeline name is required")
+        if len(name) > 100:
+            raise ValueError("pipeline name is too long")
+        validated = validate_stages(stages)
+        now = self.now()
+        with self.db.transaction():
+            pipeline_id = _new_id("pipe")
+            slug = self._unique_pipeline_slug(name)
+            self.db.execute(
+                "INSERT INTO pipelines(id, slug, name, stages, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (pipeline_id, slug, name.strip(), json.dumps(validated), now, now),
+            )
+        return self._require_pipeline(pipeline_id)
+
+    def update_pipeline(
+        self, pipeline_id: str, name: Any = None, stages: Any = None
+    ) -> dict[str, Any]:
+        with self.db.transaction():
+            pipeline = self._require_pipeline(pipeline_id)
+            new_name = pipeline["name"]
+            new_stages = pipeline["stages"]
+            if name is not None:
+                if not isinstance(name, str) or not name.strip() or len(name) > 100:
+                    raise ValueError("pipeline name is required")
+                new_name = name.strip()
+            if stages is not None:
+                new_stages = validate_stages(stages)
+            self.db.execute(
+                "UPDATE pipelines SET name = ?, stages = ?, updated_at = ? WHERE id = ?",
+                (new_name, json.dumps(new_stages), self.now(), pipeline_id),
+            )
+        return self._require_pipeline(pipeline_id)
+
+    def delete_pipeline(self, pipeline_id: str) -> None:
+        with self.db.transaction():
+            self._require_pipeline(pipeline_id)
+            self.db.execute("DELETE FROM pipelines WHERE id = ?", (pipeline_id,))
+
+    # ------------------------------------------------------------------ queue / item helpers
+
+    def _tail_position(self, column: str = "queue", value: str = "normal", kind: str = "full") -> int:
+        if kind == "preview":
+            row = self.db.fetchone(
+                "SELECT COALESCE(MAX(position), -1) + 1 AS next FROM items WHERE kind = 'preview'"
+            )
+        else:
+            row = self.db.fetchone(
+                "SELECT COALESCE(MAX(position), -1) + 1 AS next FROM items "
+                f"WHERE kind = 'full' AND {column} = ? AND status NOT IN ('completed', 'failed', 'cancelled')",
+                (value,),
+            )
+        return int(row["next"])
+
+    @staticmethod
+    def _lane_rank(item: dict[str, Any]) -> int:
+        if item["kind"] == "preview":
+            return 0
+        return 1 if item["queue"] == "priority" else 2
+
+    def _require_item(self, item_id: str) -> dict[str, Any]:
+        item = self._get_item(item_id)
+        if item is None:
+            raise NotFoundError("item not found")
+        return item
+
+    # ------------------------------------------------------------------ add / edit / move items
+
+    def add_item(
+        self,
+        *,
+        source: dict[str, Any],
+        pipeline_id: str,
+        queue: str = "normal",
+        output_name: str | None = None,
+    ) -> dict[str, Any]:
+        if queue not in ("normal", "priority"):
+            raise ValueError("queue must be normal or priority")
+        if not isinstance(source, dict):
+            raise ValueError("source must be an object")
+        now = self.now()
+        with self.db.transaction():
+            pipeline = self._require_pipeline(pipeline_id)
+            snapshot = self._snapshot_from_pipeline(pipeline)
+            kind = source.get("type")
+            source_url: str | None = None
+            if kind == "local":
+                rel = normalize_relpath(source.get("path", ""))
+                if not is_mkv_name(rel):
+                    raise ValueError("source must be an MKV file")
+                path = library_path(self.config.library_dir, rel)
+                if not path.is_file():
+                    raise ValueError("source file was not found in the library")
+                source_relpath = rel
+                status = "queued"
+                download_state = "none"
+            elif kind == "url":
+                url = source.get("url")
+                if not isinstance(url, str) or not (
+                    url.startswith("http://") or url.startswith("https://")
+                ):
+                    raise ValueError("url must start with http:// or https://")
+                source_url = url.strip()
+                source_relpath = self._unique_download_relpath(source_slug_from_url(source_url))
+                status = "downloading"
+                download_state = "pending"
+            else:
+                raise ValueError("source type must be local or url")
+
+            candidate = self._default_output_relpath(pipeline["slug"], source_relpath, output_name)
+            if output_name is not None:
+                self._ensure_free_relpath(candidate)
+                output_relpath = candidate
+            else:
+                output_relpath = self._unique_relpath(candidate)
+            self._ensure_output_parent(output_relpath)
+            item_id = _new_id("item")
+            item = {
+                "id": item_id,
+                "kind": "full",
+                "session_id": None,
+                "label": PurePosixPath(source_relpath).name,
+                "source_relpath": source_relpath,
+                "source_url": source_url,
+                "queue": queue,
+                "position": self._tail_position("queue", queue, "full"),
+                "pipeline_slug": snapshot["slug"],
+                "pipeline_snapshot": snapshot,
+                "output_relpath": output_relpath,
+                "status": status,
+                "stage_index": 0,
+                "stages_state": _new_stage_states(len(snapshot["stages"])),
+                "ready_at": None,
+                "error": None,
+                "download_state": download_state,
+                "download_progress": 0.0,
+                "download_error": None,
+                "created_at": now,
+                "started_at": None,
+                "finished_at": None,
+                "updated_at": now,
+            }
+            self._insert_item(item)
+        return item
+
+    def edit_item(
+        self,
+        item_id: str,
+        *,
+        pipeline_id: str | None = None,
+        stages: Any = None,
+        output_name: str | None = None,
+    ) -> dict[str, Any]:
+        with self.db.transaction():
+            item = self._require_item(item_id)
+            if item["kind"] != "full":
+                raise ConflictError("preview render items cannot be edited")
+            editable = (
+                item["status"] in ("queued", "downloading", "waiting_schedule")
+                and item["stage_index"] == 0
+                and all(stage["status"] == "pending" for stage in item["stages_state"])
+            )
+            if not editable:
+                raise ConflictError("item can only be edited before its first stage starts")
+
+            snapshot = copy.deepcopy(item["pipeline_snapshot"])
+            pipeline_changed = False
+            if pipeline_id is not None:
+                pipeline = self._require_pipeline(pipeline_id)
+                snapshot = self._snapshot_from_pipeline(pipeline)
+                pipeline_changed = True
+            if stages is not None:
+                snapshot["stages"] = validate_stages(stages)
+            else:
+                # Re-validate existing stages if nothing replaced them.
+                snapshot["stages"] = [validate_stage(stage) for stage in snapshot["stages"]]
+
+            if pipeline_changed and output_name is None:
+                candidate = self._default_output_relpath(
+                    snapshot["slug"], item["source_relpath"], None
+                )
+                output_relpath = self._unique_relpath(candidate, exclude_item_id=item_id)
+            elif output_name is not None:
+                candidate = self._default_output_relpath(
+                    item["pipeline_slug"] if not pipeline_changed else snapshot["slug"],
+                    item["source_relpath"],
+                    output_name,
+                )
+                self._ensure_free_relpath(candidate, exclude_item_id=item_id)
+                output_relpath = candidate
+            else:
+                output_relpath = item["output_relpath"]
+
+            item["pipeline_snapshot"] = snapshot
+            item["pipeline_slug"] = snapshot["slug"]
+            item["stages_state"] = _new_stage_states(len(snapshot["stages"]))
+            item["output_relpath"] = output_relpath
+            self._ensure_output_parent(output_relpath)
+            self._save_item(item)
+        return item
+
+    def move_item(self, item_id: str, target_queue: str) -> dict[str, Any]:
+        if target_queue not in ("normal", "priority"):
+            raise ValueError("queue must be normal or priority")
+        with self.db.transaction():
+            item = self._require_item(item_id)
+            if item["kind"] != "full" or item["status"] not in ("queued", "waiting_schedule"):
+                raise ConflictError("only queued or waiting full-run items can change queue")
+            if item["queue"] == target_queue:
+                return item
+            item["queue"] = target_queue
+            item["position"] = self._tail_position("queue", target_queue, "full")
+            self._save_item(item)
+        return item
+
+    def reorder_queue(self, queue: str, item_ids: Any) -> list[dict[str, Any]]:
+        if queue not in ("normal", "priority"):
+            raise ValueError("queue must be normal or priority")
+        if not isinstance(item_ids, list) or any(not isinstance(i, str) for i in item_ids):
+            raise ValueError("item_ids must be a list of ids")
+        if len(set(item_ids)) != len(item_ids):
+            raise ValueError("item_ids contains duplicates")
+        with self.db.transaction():
+            rows = self.db.fetchall(
+                "SELECT * FROM items WHERE kind = 'full' AND queue = ? "
+                "AND status NOT IN ('completed', 'failed', 'cancelled') ORDER BY position, id",
+                (queue,),
+            )
+            items = [self._row_to_item(row) for row in rows]
+            queued = [item for item in items if item["status"] in ("queued", "waiting_schedule")]
+            queued_ids = {item["id"] for item in queued}
+            if set(item_ids) != queued_ids:
+                raise ConflictError(
+                    "item_ids must list every queued or waiting item in this queue exactly once"
+                )
+            # Reuse only the slots occupied by queued items so active/downloading/fixed items
+            # keep their exact relative positions.
+            slots = sorted(item["position"] for item in queued)
+            by_id = {item["id"]: item for item in queued}
+            for position, queued_id in zip(slots, item_ids):
+                item = by_id[queued_id]
+                item["position"] = position
+                self._save_item(item)
+            return [by_id[i] for i in item_ids]
+
+    # ------------------------------------------------------------------ pause / resume / cancel / delete / rerun
+
+    def pause_item(self, item_id: str) -> dict[str, Any]:
+        with self.db.transaction():
+            item = self._require_item(item_id)
+            if item["kind"] != "full":
+                raise ConflictError("preview renders cannot be paused")
+            if item["status"] == "downloading":
+                if item["download_state"] == "pending":
+                    item["download_state"] = "paused"
+                    self._save_item(item)
+                    self._queued_actions.append(
+                        Action("stop_download", ("stop_download", item_id), {"item_id": item_id})
+                    )
+                    return item
+                raise ConflictError("download is not active")
+            if item["status"] not in ("running", "waiting_schedule", "preempted"):
+                raise ConflictError("only an active item can be paused")
+            item["status"] = "paused"
+            self._save_item(item)
+        return item
+
+    def resume_item(self, item_id: str) -> dict[str, Any]:
+        with self.db.transaction():
+            item = self._require_item(item_id)
+            if item["kind"] != "full":
+                raise ConflictError("preview renders cannot be paused or resumed")
+            if item["status"] == "downloading" and item["download_state"] == "paused":
+                item["download_state"] = "pending"
+                self._save_item(item)
+                return item
+            if item["status"] != "paused":
+                raise ConflictError("item is not paused")
+            item["status"] = "running"
+            self._save_item(item)
+        return item
+
+    def cancel_item(self, item_id: str) -> dict[str, Any]:
+        with self.db.transaction():
+            item = self._require_item(item_id)
+            if item["status"] in TERMINAL_ITEM_STATES:
+                raise ConflictError("item is already finished")
+            now = self.now()
+            item["status"] = "cancelled"
+            item["finished_at"] = now
+            item["error"] = None
+            if item["download_state"] in ("pending", "paused"):
+                item["download_state"] = "cancelled"
+                self._queued_actions.append(
+                    Action("stop_download", ("stop_download", item_id), {"item_id": item_id})
+                )
+                self._remove_tree(f"{WORK_ROOT}/work/downloads/{item_id}", allow_hidden=True)
+
+            stage = item["stages_state"][item["stage_index"]]
+            if stage["status"] in ("running", "suspending", "resuming") and stage["worker_job_id"]:
+                stage["status"] = "cancelling"
+                stage["block_slot"] = True
+                stage["retry_at"] = 0.0
+                stage["retry_count"] = 0
+            elif stage["status"] == "suspended" and stage["worker_job_id"]:
+                stage["status"] = "cancelling"
+                stage["block_slot"] = False
+                stage["retry_at"] = 0.0
+                stage["retry_count"] = 0
+            elif stage["status"] in ("submitting", "reconciling", "cancelling"):
+                # The in-flight action result / verification decides whether a job still needs cancelling.
+                stage["retry_at"] = 0.0
+            else:
+                stage["status"] = "cancelled"
+                stage["finished_at"] = now
+                stage["block_slot"] = False
+                self._cleanup_item_work(item_id)
+                self._remove_partial_output(item)
+            self._save_item(item)
+        return item
+
+    def delete_item(self, item_id: str) -> None:
+        with self.db.transaction():
+            item = self._require_item(item_id)
+            if item["kind"] != "full":
+                raise ConflictError("preview renders are deleted by deleting their preview session")
+            if item["status"] not in TERMINAL_ITEM_STATES:
+                raise ConflictError("only finished items can be deleted")
+            if any(stage["status"] in BUSY_STAGE_STATES for stage in item["stages_state"]):
+                raise ConflictError("worker cancellation is still pending")
+            self._cleanup_item_work(item_id)
+            self.db.execute("DELETE FROM items WHERE id = ?", (item_id,))
+
+    def rerun_item(self, item_id: str, queue: str | None = None) -> dict[str, Any]:
+        if queue is not None and queue not in ("normal", "priority"):
+            raise ValueError("queue must be normal or priority")
+        now = self.now()
+        with self.db.transaction():
+            original = self._require_item(item_id)
+            if original["kind"] != "full":
+                raise ConflictError("only full-run items can be re-run")
+            if original["status"] not in TERMINAL_ITEM_STATES:
+                raise ConflictError("only finished items can be re-run")
+            source = library_path(self.config.library_dir, original["source_relpath"])
+            if not source.is_file():
+                raise ConflictError("the original source file is no longer in the library")
+            snapshot = copy.deepcopy(original["pipeline_snapshot"])
+            candidate = self._default_output_relpath(
+                snapshot["slug"], original["source_relpath"], None
+            )
+            output_relpath = self._unique_relpath(candidate)
+            self._ensure_output_parent(output_relpath)
+            target_queue = queue or original["queue"] or "normal"
+            new_item = {
+                "id": _new_id("item"),
+                "kind": "full",
+                "session_id": None,
+                "label": original["label"],
+                "source_relpath": original["source_relpath"],
+                "source_url": None,
+                "queue": target_queue,
+                "position": self._tail_position("queue", target_queue, "full"),
+                "pipeline_slug": snapshot["slug"],
+                "pipeline_snapshot": snapshot,
+                "output_relpath": output_relpath,
+                "status": "queued",
+                "stage_index": 0,
+                "stages_state": _new_stage_states(len(snapshot["stages"])),
+                "ready_at": None,
+                "error": None,
+                "download_state": "none",
+                "download_progress": 0.0,
+                "download_error": None,
+                "created_at": now,
+                "started_at": None,
+                "finished_at": None,
+                "updated_at": now,
+            }
+            self._insert_item(new_item)
+        return new_item
+
+    # ------------------------------------------------------------------ preview sessions
+
+    def _candidate_snapshot(self, candidate: Any, default_label: str | None = None) -> tuple[str, dict[str, Any]]:
+        if not isinstance(candidate, dict):
+            raise ValueError("candidate must be an object")
+        label = candidate.get("label", default_label)
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("candidate label is required")
+        label = label.strip()
+        pipeline_id = candidate.get("pipeline_id")
+        if pipeline_id is not None and not isinstance(pipeline_id, str):
+            raise ValueError("pipeline_id must be a string")
+        stages_input = candidate.get("stages")
+        if pipeline_id:
+            pipeline = self._require_pipeline(pipeline_id)
+            snapshot = self._snapshot_from_pipeline(pipeline)
+            if stages_input is not None:
+                snapshot["stages"] = validate_stages(stages_input)
+        else:
+            if stages_input is None:
+                raise ValueError("candidate needs a pipeline_id or stages")
+            snapshot = {
+                "pipeline_id": None,
+                "name": label,
+                "slug": "custom",
+                "stages": validate_stages(stages_input),
+            }
+        return label, snapshot
+
+    def _create_preview_item(
+        self,
+        session_id: str,
+        clip_relpath: str,
+        source_stem: str,
+        label: str,
+        slug: str,
+        snapshot: dict[str, Any],
+        position: int,
+        now: float,
+    ) -> dict[str, Any]:
+        item_id = _new_id("item")
+        candidate = f"previews/{session_id}/{slug}/{source_stem}.mkv"
+        output_relpath = self._unique_relpath(candidate)
+        self._ensure_output_parent(output_relpath)
+        item = {
+            "id": item_id,
+            "kind": "preview",
+            "session_id": session_id,
+            "label": label,
+            "source_relpath": clip_relpath,
+            "source_url": None,
+            "queue": None,
+            "position": position,
+            "pipeline_slug": snapshot["slug"],
+            "pipeline_snapshot": snapshot,
+            "output_relpath": output_relpath,
+            "status": "queued",
+            "stage_index": 0,
+            "stages_state": _new_stage_states(len(snapshot["stages"])),
+            "ready_at": None,
+            "error": None,
+            "download_state": "none",
+            "download_progress": 0.0,
+            "download_error": None,
+            "created_at": now,
+            "started_at": None,
+            "finished_at": None,
+            "updated_at": now,
+        }
+        self._insert_item(item)
+        return item
+
+    def create_preview_session(
+        self,
+        *,
+        source_relpath: Any,
+        timestamp: Any = 0,
+        duration: Any = PREVIEW_DEFAULT_DURATION,
+        candidates: Any,
+    ) -> dict[str, Any]:
+        rel = normalize_relpath(source_relpath or "")
+        if not is_mkv_name(rel):
+            raise ValueError("preview source must be an MKV file")
+        source_path = library_path(self.config.library_dir, rel)
+        if not source_path.is_file():
+            raise ValueError("preview source file was not found")
+        if isinstance(timestamp, bool) or isinstance(duration, bool):
+            raise ValueError("timestamp and duration must be numbers")
+        try:
+            ts = float(timestamp)
+            dur = float(duration)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("timestamp and duration must be numbers") from exc
+        if not math.isfinite(ts) or ts < 0:
+            raise ValueError("timestamp must be a finite number zero or positive")
+        if not math.isfinite(dur) or dur <= 0 or dur > PREVIEW_MAX_DURATION:
+            raise ValueError(f"duration must be greater than 0 and at most {PREVIEW_MAX_DURATION:g} seconds")
+        if not isinstance(candidates, list) or not candidates:
+            raise ValueError("at least one preview candidate is required")
+        now = self.now()
+        with self.db.transaction():
+            session_id = _new_id("prev")
+            clip_rel = self.session_clip_rel(session_id)
+            source_stem = PurePosixPath(rel).stem or "source"
+            position = self._tail_position(kind="preview")
+            seen_slugs: set[str] = set()
+            prepared = []
+            for index, candidate in enumerate(candidates):
+                label, snapshot = self._candidate_snapshot(candidate, default_label=f"Config {index + 1}")
+                slug = slugify(label, fallback=f"config-{index + 1}")
+                if slug in seen_slugs:
+                    number = 2
+                    while f"{slug}-{number}" in seen_slugs:
+                        number += 1
+                    slug = f"{slug}-{number}"
+                seen_slugs.add(slug)
+                item = self._create_preview_item(
+                    session_id, clip_rel, source_stem, label, slug, snapshot, position + index, now
+                )
+                prepared.append((label, slug, item["id"]))
+            self.db.execute(
+                "INSERT INTO preview_sessions(id, source_relpath, timestamp, duration, clip_relpath, "
+                "clip_status, clip_error, created_at) VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?)",
+                (session_id, rel, ts, dur, clip_rel, now),
+            )
+            for label, slug, item_id in prepared:
+                self.db.execute(
+                    "INSERT INTO preview_candidates(id, session_id, label, slug, item_id) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (_new_id("cand"), session_id, label, slug, item_id),
+                )
+        return self.get_preview_session(session_id)
+
+    def get_preview_session(self, session_id: str) -> dict[str, Any]:
+        row = self.db.fetchone("SELECT * FROM preview_sessions WHERE id = ?", (session_id,))
+        if row is None:
+            raise NotFoundError("preview session not found")
+        session = dict(row)
+        session["candidates"] = [
+            dict(c)
+            for c in self.db.fetchall(
+                "SELECT * FROM preview_candidates WHERE session_id = ? ORDER BY rowid", (session_id,)
+            )
+        ]
+        return session
+
+    def add_preview_candidate(self, session_id: str, candidate: Any) -> dict[str, Any]:
+        now = self.now()
+        with self.db.transaction():
+            row = self.db.fetchone("SELECT * FROM preview_sessions WHERE id = ?", (session_id,))
+            if row is None:
+                raise NotFoundError("preview session not found")
+            if row["clip_status"] == "failed":
+                raise ConflictError("clip extraction failed for this session")
+            label, snapshot = self._candidate_snapshot(candidate)
+            existing = self.db.fetchall(
+                "SELECT slug FROM preview_candidates WHERE session_id = ?", (session_id,)
+            )
+            used = {r["slug"] for r in existing}
+            slug = slugify(label, fallback="candidate")
+            if slug in used:
+                number = 2
+                while f"{slug}-{number}" in used:
+                    number += 1
+                slug = f"{slug}-{number}"
+            source_stem = PurePosixPath(row["source_relpath"]).stem or "source"
+            position = self._tail_position(kind="preview")
+            item = self._create_preview_item(
+                session_id,
+                row["clip_relpath"],
+                source_stem,
+                label,
+                slug,
+                snapshot,
+                position,
+                now,
+            )
+            self.db.execute(
+                "INSERT INTO preview_candidates(id, session_id, label, slug, item_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (_new_id("cand"), session_id, label, slug, item["id"]),
+            )
+        return item
+
+    def delete_preview_session(self, session_id: str) -> None:
+        with self.db.transaction():
+            row = self.db.fetchone("SELECT * FROM preview_sessions WHERE id = ?", (session_id,))
+            if row is None:
+                raise NotFoundError("preview session not found")
+            if row["clip_status"] == "preparing":
+                raise ConflictError("clip extraction is still running")
+            items = [
+                self._row_to_item(item_row)
+                for item_row in self.db.fetchall(
+                    "SELECT * FROM items WHERE session_id = ?", (session_id,)
+                )
+            ]
+            for item in items:
+                queued_unstarted = item["status"] == "queued" and all(
+                    stage["status"] == "pending" for stage in item["stages_state"]
+                )
+                active = item["status"] not in TERMINAL_ITEM_STATES and not queued_unstarted
+                stage_busy = any(
+                    stage["status"] in BUSY_STAGE_STATES for stage in item["stages_state"]
+                )
+                if active or stage_busy:
+                    raise ConflictError("cancel active preview renders before deleting the session")
+            self.db.execute("DELETE FROM items WHERE session_id = ?", (session_id,))
+            self.db.execute("DELETE FROM preview_candidates WHERE session_id = ?", (session_id,))
+            self.db.execute("DELETE FROM preview_sessions WHERE id = ?", (session_id,))
+        for item in items:
+            self._cleanup_item_work(item["id"])
+        self._remove_tree(f"previews/{session_id}")
+        self._remove_tree(f"{WORK_ROOT}/work/sessions/{session_id}", allow_hidden=True)
+
+    # ------------------------------------------------------------------ tuning helpers
+
+    def _settings_and_schedule(self) -> tuple[dict[str, Any], Schedule]:
+        settings = self.get_settings()
+        return settings, parse_schedule(settings)
+
+    def _stage_allowed(
+        self,
+        item: dict[str, Any],
+        stage_index: int,
+        now: float,
+        settings: dict[str, Any],
+        schedule: Schedule,
+    ) -> bool:
+        if item["kind"] == "preview":
+            return True
+        stages = item["pipeline_snapshot"]["stages"]
+        if stage_index >= len(stages) or not stages[stage_index].get("window_restricted", False):
+            return True
+        if item["queue"] == "priority" and settings.get("priority_bypass_windows", False):
+            return True
+        return schedule_allows(datetime.fromtimestamp(now, tz=timezone.utc), schedule)
+
+    def _worker_base_url(self, settings: dict[str, Any], worker: str) -> str:
+        return settings["workers"][worker]
+
+    def _stage_base_url(
+        self, item: dict[str, Any], stage_index: int, stage: dict[str, Any], settings: dict[str, Any]
+    ) -> str:
+        stored = stage.get("base_url")
+        if stored:
+            return str(stored)
+        worker = item["pipeline_snapshot"]["stages"][stage_index]["worker"]
+        return self._worker_base_url(settings, worker)
+
+    def _stage_action(
+        self,
+        kind: str,
+        item: dict[str, Any],
+        stage_index: int,
+        stage: dict[str, Any],
+        settings: dict[str, Any],
+        **extra: Any,
+    ) -> Action:
+        payload: dict[str, Any] = {
+            "item_id": item["id"],
+            "stage_index": stage_index,
+            "base_url": self._stage_base_url(item, stage_index, stage, settings),
+        }
+        if stage.get("worker_job_id"):
+            payload["worker_job_id"] = stage["worker_job_id"]
+        payload.update(extra)
+        return Action(kind, (kind, item["id"], stage_index), payload)
+
+    def _stage_payload(
+        self, item: dict[str, Any], stage_index: int, settings: dict[str, Any]
+    ) -> dict[str, Any]:
+        stages = item["pipeline_snapshot"]["stages"]
+        stage_spec = stages[stage_index]
+        if stage_index == 0:
+            input_rel = item["source_relpath"]
+        else:
+            input_rel = self.work_stage_rel(item["id"], stage_index - 1)
+        if stage_index == len(stages) - 1:
+            output_rel = item["output_relpath"]
+        else:
+            output_rel = self.work_stage_rel(item["id"], stage_index)
+        return {
+            "worker": stage_spec["worker"],
+            "base_url": self._worker_base_url(settings, stage_spec["worker"]),
+            "input": f"/input/{input_rel}",
+            "output": f"/output/{output_rel}",
+            "options": copy.deepcopy(stage_spec["options"]),
+            "output_rel": output_rel,
+        }
+
+    # ------------------------------------------------------------------ stage completion / failure
+
+    def _advance_stage(self, item: dict[str, Any], stage_index: int, settings: dict[str, Any]) -> None:
+        now = self.now()
+        item["stages_state"][stage_index]["block_slot"] = False
+        if stage_index + 1 >= len(item["stages_state"]):
+            item["status"] = "completed"
+            item["finished_at"] = now
+            item["error"] = None
+            item["ready_at"] = None
+            self._cleanup_item_work(item["id"])
+            return
+        item["stage_index"] = stage_index + 1
+        item["ready_at"] = now + float(settings.get("inter_stage_delay_seconds", 0.0))
+        item["error"] = None
+
+    def _fail_item(self, item: dict[str, Any], stage_index: int, error: str, settings: dict[str, Any] | None = None) -> None:
+        if item["status"] == "cancelled":
+            self._cancel_stage_cleanup(item, stage_index)
+            return
+        now = self.now()
+        stage = item["stages_state"][stage_index]
+        stage["status"] = "failed"
+        stage["error"] = error
+        stage["finished_at"] = now
+        stage["block_slot"] = False
+        stage["worker_offline"] = False
+        item["status"] = "failed"
+        item["error"] = error
+        item["finished_at"] = now
+        item["ready_at"] = None
+        self._cleanup_item_work(item["id"])
+        self._remove_partial_output(item)
+
+    def _cancel_stage_cleanup(self, item: dict[str, Any], stage_index: int) -> None:
+        now = self.now()
+        stage = item["stages_state"][stage_index]
+        if stage["status"] != "cancelled":
+            stage["status"] = "cancelled"
+            stage["finished_at"] = now
+        stage["block_slot"] = False
+        stage["worker_offline"] = False
+        self._cleanup_item_work(item["id"])
+        self._remove_partial_output(item)
+
+    def _apply_worker_record(
+        self, item: dict[str, Any], stage_index: int, record: dict[str, Any], settings: dict[str, Any]
+    ) -> None:
+        stage = item["stages_state"][stage_index]
+        state = record_state(record)
+        percent, eta = record_progress(record)
+        stage["percent"] = max(float(stage.get("percent") or 0.0), percent)
+        stage["eta_seconds"] = eta
+
+        if state == "completed":
+            stage["status"] = "completed"
+            stage["percent"] = 100.0
+            stage["eta_seconds"] = None
+            stage["finished_at"] = self.now()
+            stage["error"] = None
+            stage["worker_offline"] = False
+            stage["block_slot"] = False
+            self._advance_stage(item, stage_index, settings)
+            return
+        if state == "failed":
+            self._fail_item(
+                item,
+                stage_index,
+                record_error(record) or "worker job failed",
+                settings,
+            )
+            return
+        if state == "cancelled":
+            stage["block_slot"] = False
+            if item["status"] == "cancelled":
+                self._cancel_stage_cleanup(item, stage_index)
+            else:
+                self._fail_item(item, stage_index, "worker job was cancelled", settings)
+            return
+        if state == "suspended":
+            if stage["status"] == "resuming":
+                polls = int(stage.get("resume_polls") or 0) + 1
+                if polls < 25:
+                    stage["resume_polls"] = polls
+                    return
+                # The resume did not take effect (worker restart or lost request); issue it again.
+                stage["resume_polls"] = 0
+                stage["status"] = "suspended"
+                stage["worker_offline"] = False
+                stage["retry_count"] = int(stage.get("retry_count") or 0) + 1
+                stage["retry_at"] = self.now()
+                stage["block_slot"] = False
+                return
+            stage["status"] = "suspended"
+            stage["worker_offline"] = False
+            stage["retry_count"] = 0
+            stage["retry_at"] = 0.0
+            stage["suspending_polls"] = 0
+            stage["resume_polls"] = 0
+            stage["block_slot"] = False
+            if item["status"] == "running" and item["kind"] != "preview":
+                item["status"] = "preempted"
+            return
+
+        if state not in ("queued", "running", "paused"):
+            self._fail_item(item, stage_index, f"worker returned unknown job state: {state or 'missing'}")
+            return
+        was_suspending = stage["status"] == "suspending"
+        stage["worker_offline"] = False
+        stage["error"] = None
+        stage["block_slot"] = True
+        stage["reconcile_attempts"] = 0
+        if was_suspending:
+            polls = int(stage.get("suspending_polls") or 0) + 1
+            if polls < 25:
+                stage["suspending_polls"] = polls
+                return
+            # The worker accepted suspend but never left running; reissue it.
+            stage["suspending_polls"] = 0
+            stage["status"] = "running"
+            stage["retry_count"] = 0
+            stage["retry_at"] = 0.0
+            return
+        if stage["status"] in ("resuming", "suspended"):
+            stage["status"] = "running"
+            stage["resume_polls"] = 0
+            stage["retry_count"] = 0
+            stage["retry_at"] = 0.0
+        else:
+            stage["retry_count"] = 0
+            stage["retry_at"] = 0.0
+
+    # ------------------------------------------------------------------ results from external actions
+
+    def handle_result(self, action: Action, result: ActionResult) -> None:
+        now = self.now()
+        payload = action.payload
+        kind = action.kind
+        with self.db.transaction():
+            if kind == "dispatch":
+                self._handle_dispatch_result(action, result, now)
+            elif kind == "poll":
+                self._handle_poll_result(action, result, now)
+            elif kind == "suspend":
+                self._handle_suspend_result(action, result, now)
+            elif kind == "resume":
+                self._handle_resume_result(action, result, now)
+            elif kind == "cancel":
+                self._handle_cancel_result(action, result, now)
+            elif kind == "reconcile":
+                self._handle_reconcile_result(action, result, now)
+            elif kind == "extract_clip":
+                self._handle_extract_result(payload.get("session_id"), result, now)
+            elif kind == "start_download":
+                self._handle_download_result(payload.get("item_id"), result, now)
+
+    def _item_and_stage(
+        self, item_id: Any, stage_index: Any
+    ) -> tuple[dict[str, Any], int, dict[str, Any]] | None:
+        if not isinstance(item_id, str) or not isinstance(stage_index, int):
+            return None
+        item = self._get_item(item_id)
+        if item is None or not (0 <= stage_index < len(item["stages_state"])):
+            return None
+        return item, stage_index, item["stages_state"][stage_index]
+
+    def _adopt_worker_job(
+        self,
+        item: dict[str, Any],
+        stage_index: int,
+        stage: dict[str, Any],
+        record: Any,
+        settings: dict[str, Any],
+        *,
+        base_url: Any = None,
+        now: float,
+    ) -> bool:
+        job_id = record.get("id") if isinstance(record, dict) else None
+        if not isinstance(job_id, str) or not job_id:
+            # A 2xx without a usable job id is an ambiguous accepted submission; list jobs
+            # instead of failing and orphaning a potentially running job.
+            stage["status"] = "reconciling"
+            stage["retry_at"] = now
+            stage["retry_count"] = 0
+            stage["reconcile_attempts"] = 0
+            stage["worker_offline"] = False
+            stage["error"] = "worker returned an invalid job record"
+            return False
+        stage["worker_job_id"] = job_id
+        if isinstance(base_url, str) and base_url:
+            stage["base_url"] = base_url
+        stage["worker_offline"] = False
+        stage["retry_count"] = 0
+        stage["retry_at"] = 0.0
+        stage["reconcile_attempts"] = 0
+        stage["error"] = None
+        if stage.get("started_at") is None:
+            stage["started_at"] = now
+        if item.get("started_at") is None:
+            item["started_at"] = now
+        if item["status"] == "cancelled":
+            state = record_state(record)
+            if state in ("cancelled", "completed", "failed"):
+                stage["status"] = "cancelled"
+                stage["finished_at"] = now
+                stage["block_slot"] = False
+                self._cleanup_item_work(item["id"])
+                self._remove_partial_output(item)
+            else:
+                stage["status"] = "cancelling"
+                stage["block_slot"] = state in ("running", "paused")
+        else:
+            stage["status"] = "running"
+            stage["block_slot"] = True
+            self._apply_worker_record(item, stage_index, record, settings)
+        return True
+
+    def _handle_dispatch_result(self, action: Action, result: ActionResult, now: float) -> None:
+        found = self._item_and_stage(action.payload.get("item_id"), action.payload.get("stage_index"))
+        if found is None:
+            return
+        item, stage_index, stage = found
+        if stage["status"] != "submitting":
+            return
+        settings = self.get_settings()
+        if result.ok:
+            self._adopt_worker_job(
+                item,
+                stage_index,
+                stage,
+                result.value,
+                settings,
+                base_url=action.payload.get("base_url"),
+                now=now,
+            )
+            self._save_item(item)
+            return
+        if result.error_kind == "rejected":
+            self._fail_item(item, stage_index, result.error or "worker rejected the job", settings)
+        elif result.error_kind == "capability":
+            self._fail_item(item, stage_index, result.error or "worker capability missing", settings)
+        else:
+            # Unreachable/5xx/malformed response is an ambiguous submission: the worker may
+            # already have created the job. Reconcile by listing matching jobs before retrying.
+            stage["status"] = "reconciling"
+            stage["retry_at"] = now
+            stage["reconcile_attempts"] = 0
+            stage["worker_offline"] = result.error_kind == "unreachable"
+            stage["error"] = result.error
+        self._save_item(item)
+
+    def _handle_poll_result(self, action: Action, result: ActionResult, now: float) -> None:
+        found = self._item_and_stage(action.payload.get("item_id"), action.payload.get("stage_index"))
+        if found is None:
+            return
+        item, stage_index, stage = found
+        if item["status"] in TERMINAL_ITEM_STATES or stage["status"] not in (
+            "running",
+            "suspending",
+            "resuming",
+        ):
+            return
+        settings = self.get_settings()
+        if result.ok:
+            record = result.value
+            before = json.dumps(item, sort_keys=True, default=str)
+            if record is None:
+                self._fail_item(
+                    item,
+                    stage_index,
+                    f"worker no longer has job {stage.get('worker_job_id')}",
+                    settings,
+                )
+            else:
+                self._apply_worker_record(item, stage_index, record, settings)
+            if json.dumps(item, sort_keys=True, default=str) != before:
+                self._save_item(item)
+            return
+        if result.error_kind == "unreachable":
+            stage["worker_offline"] = True
+            stage["retry_count"] = int(stage.get("retry_count") or 0) + 1
+            stage["retry_at"] = now + min(3.0, _backoff(stage["retry_count"]))
+        else:
+            self._fail_item(item, stage_index, result.error or "worker polling failed", settings)
+        self._save_item(item)
+
+    def _verify_stage(self, stage: dict[str, Any], now: float, *, delay: float = 0.0) -> None:
+        stage["status"] = "reconciling"
+        if delay > 0:
+            stage["retry_count"] = int(stage.get("retry_count") or 0) + 1
+            stage["retry_at"] = now + delay
+        else:
+            stage["retry_count"] = 0
+            stage["retry_at"] = 0.0
+        stage["worker_offline"] = delay > 0
+        stage["error"] = None
+
+    def _handle_suspend_result(self, action: Action, result: ActionResult, now: float) -> None:
+        found = self._item_and_stage(action.payload.get("item_id"), action.payload.get("stage_index"))
+        if found is None:
+            return
+        item, stage_index, stage = found
+        if stage["status"] not in ("suspending", "running"):
+            return
+        if result.ok:
+            record = result.value
+            if isinstance(record, dict) and record_state(record) in (
+                "suspended",
+                "completed",
+                "failed",
+                "cancelled",
+            ):
+                self._apply_worker_record(item, stage_index, record, self.get_settings())
+                self._save_item(item)
+            return
+        if stage["status"] != "suspending":
+            return
+        if result.error_kind == "capability":
+            stage["cancel_then_fail_error"] = result.error or "worker could not suspend job"
+            stage["status"] = "cancelling"
+            stage["block_slot"] = True
+            stage["retry_at"] = 0.0
+            stage["retry_count"] = 0
+            stage["error"] = stage["cancel_then_fail_error"]
+        elif result.error_kind == "unreachable":
+            self._verify_stage(stage, now, delay=_backoff(int(stage.get("retry_count") or 0) + 1))
+            stage["error"] = result.error
+        else:
+            # Conflict (job already suspended/completed) or an odd response: inspect the job.
+            self._verify_stage(stage, now)
+        self._save_item(item)
+
+    def _handle_resume_result(self, action: Action, result: ActionResult, now: float) -> None:
+        found = self._item_and_stage(action.payload.get("item_id"), action.payload.get("stage_index"))
+        if found is None:
+            return
+        item, stage_index, stage = found
+        if stage["status"] != "resuming":
+            return
+        if result.ok:
+            record = result.value
+            if isinstance(record, dict) and record_state(record) in (
+                "running",
+                "queued",
+                "paused",
+                "completed",
+                "failed",
+                "cancelled",
+            ):
+                self._apply_worker_record(item, stage_index, record, self.get_settings())
+                self._save_item(item)
+            return
+        if result.error_kind == "capability":
+            stage["cancel_then_fail_error"] = result.error or "worker could not resume job"
+            stage["status"] = "cancelling"
+            stage["block_slot"] = False
+            stage["retry_at"] = 0.0
+            stage["retry_count"] = 0
+            stage["error"] = stage["cancel_then_fail_error"]
+        elif result.error_kind == "unreachable":
+            self._verify_stage(stage, now, delay=_backoff(int(stage.get("retry_count") or 0) + 1))
+            stage["error"] = result.error
+        else:
+            # Conflict/odd response: inspect actual state, but do not tight-loop retries.
+            previous = int(stage.get("retry_count") or 0) + 1
+            self._verify_stage(stage, now, delay=_backoff(previous))
+            stage["worker_offline"] = False
+            stage["error"] = result.error
+        self._save_item(item)
+
+    def _handle_cancel_result(self, action: Action, result: ActionResult, now: float) -> None:
+        found = self._item_and_stage(action.payload.get("item_id"), action.payload.get("stage_index"))
+        if found is None:
+            return
+        item, stage_index, stage = found
+        if stage["status"] != "cancelling":
+            return
+        if result.ok:
+            record = result.value
+            if isinstance(record, dict) and record_state(record) in (
+                "cancelled",
+                "completed",
+                "failed",
+            ):
+                pending_error = stage.get("cancel_then_fail_error")
+                if pending_error and item["status"] != "cancelled":
+                    state = record_state(record)
+                    if state == "completed":
+                        self._apply_worker_record(item, stage_index, record, self.get_settings())
+                    elif state == "failed":
+                        self._fail_item(
+                            item,
+                            stage_index,
+                            record_error(record) or str(pending_error),
+                            self.get_settings(),
+                        )
+                    else:
+                        self._fail_item(item, stage_index, str(pending_error), self.get_settings())
+                else:
+                    self._cancel_stage_cleanup(item, stage_index)
+                self._save_item(item)
+                return
+            # Accepted but not yet terminal: verify before releasing the slot.
+            self._verify_stage(stage, now)
+            self._save_item(item)
+            return
+        if result.error_kind == "unreachable":
+            stage["retry_count"] = int(stage.get("retry_count") or 0) + 1
+            stage["retry_at"] = now + _backoff(stage["retry_count"])
+            stage["worker_offline"] = True
+            stage["error"] = result.error
+        elif result.error_kind == "capability":
+            pending_error = stage.get("cancel_then_fail_error")
+            if pending_error and item["status"] != "cancelled":
+                self._fail_item(item, stage_index, str(pending_error), self.get_settings())
+            else:
+                stage["status"] = "failed"
+                stage["error"] = result.error or "worker could not cancel job"
+                stage["finished_at"] = now
+                stage["block_slot"] = False
+                stage["worker_offline"] = False
+                self._cleanup_item_work(item["id"])
+                self._remove_partial_output(item)
+                if item["status"] == "cancelled":
+                    item["error"] = stage["error"]
+        else:
+            # Conflict/odd response: verify actual job state before releasing the slot.
+            self._verify_stage(stage, now)
+        self._save_item(item)
+
+    def _handle_reconcile_result(self, action: Action, result: ActionResult, now: float) -> None:
+        found = self._item_and_stage(action.payload.get("item_id"), action.payload.get("stage_index"))
+        if found is None:
+            return
+        item, stage_index, stage = found
+        if stage["status"] != "reconciling":
+            return
+        settings = self.get_settings()
+        if result.ok:
+            value = result.value
+            if isinstance(value, tuple) and len(value) == 2:
+                record, resolved_base = value
+            else:
+                record, resolved_base = value, action.payload.get("base_url")
+            if record is None:
+                if stage.get("worker_job_id"):
+                    if item["status"] == "cancelled":
+                        self._cancel_stage_cleanup(item, stage_index)
+                    else:
+                        self._fail_item(
+                            item,
+                            stage_index,
+                            f"worker no longer has job {stage.get('worker_job_id')}",
+                            settings,
+                        )
+                    self._save_item(item)
+                    return
+                attempts = int(stage.get("reconcile_attempts") or 0) + 1
+                if attempts < RECONCILE_EMPTY_ATTEMPTS:
+                    # Give an in-flight submission a short grace period before resubmitting.
+                    stage["reconcile_attempts"] = attempts
+                    stage["retry_at"] = now
+                    stage["worker_offline"] = False
+                    stage["error"] = None
+                    self._save_item(item)
+                    return
+                if item["status"] == "cancelled":
+                    self._cancel_stage_cleanup(item, stage_index)
+                    self._save_item(item)
+                    return
+                stage["status"] = "pending"
+                stage["worker_job_id"] = None
+                stage["base_url"] = None
+                stage["block_slot"] = False
+                stage["retry_at"] = 0.0
+                stage["retry_count"] = 0
+                stage["reconcile_attempts"] = 0
+                stage["worker_offline"] = False
+                stage["error"] = None
+                self._save_item(item)
+                return
+            if not isinstance(record, dict):
+                stage["status"] = "reconciling"
+                stage["retry_at"] = now
+                stage["worker_offline"] = False
+                stage["error"] = "worker returned an invalid job record"
+                self._save_item(item)
+                return
+            if item["status"] == "cancelled" or stage.get("cancel_then_fail_error"):
+                job_id = record.get("id")
+                if not isinstance(job_id, str) or not job_id:
+                    stage["status"] = "reconciling"
+                    stage["retry_at"] = now
+                    stage["worker_offline"] = False
+                    stage["error"] = "worker returned an invalid job record"
+                    self._save_item(item)
+                    return
+                stage["worker_job_id"] = job_id
+                if not stage.get("base_url") and isinstance(resolved_base, str):
+                    stage["base_url"] = resolved_base
+                if stage.get("started_at") is None:
+                    stage["started_at"] = now
+                state = record_state(record)
+                if state in ("cancelled", "completed", "failed"):
+                    pending_error = stage.get("cancel_then_fail_error")
+                    if pending_error and item["status"] != "cancelled":
+                        if state == "completed":
+                            self._apply_worker_record(item, stage_index, record, settings)
+                        elif state == "failed":
+                            self._fail_item(
+                                item,
+                                stage_index,
+                                record_error(record) or str(pending_error),
+                                settings,
+                            )
+                        else:
+                            self._fail_item(item, stage_index, str(pending_error), settings)
+                    else:
+                        self._cancel_stage_cleanup(item, stage_index)
+                else:
+                    stage["status"] = "cancelling"
+                    stage["block_slot"] = state in ("running", "paused")
+                    stage["retry_count"] = int(stage.get("retry_count") or 0) + 1
+                    stage["retry_at"] = now + _backoff(stage["retry_count"])
+                    stage["worker_offline"] = False
+                    stage["error"] = stage.get("cancel_then_fail_error")
+                self._save_item(item)
+                return
+            self._adopt_worker_job(
+                item,
+                stage_index,
+                stage,
+                record,
+                settings,
+                base_url=resolved_base,
+                now=now,
+            )
+            self._save_item(item)
+            return
+        if result.error_kind == "unreachable":
+            stage["retry_count"] = int(stage.get("retry_count") or 0) + 1
+            stage["retry_at"] = now + _backoff(stage["retry_count"])
+            stage["worker_offline"] = True
+            stage["error"] = result.error
+        elif item["status"] == "cancelled":
+            self._cancel_stage_cleanup(item, stage_index)
+        else:
+            self._fail_item(item, stage_index, result.error or "worker reconciliation failed", settings)
+        self._save_item(item)
+
+    def _handle_extract_result(self, session_id: Any, result: ActionResult, now: float) -> None:
+        if not isinstance(session_id, str):
+            return
+        row = self.db.fetchone("SELECT * FROM preview_sessions WHERE id = ?", (session_id,))
+        if row is None:
+            return
+        if row["clip_status"] != "preparing":
+            return
+        if result.ok:
+            self.db.execute(
+                "UPDATE preview_sessions SET clip_status = 'ready', clip_error = NULL WHERE id = ?",
+                (session_id,),
+            )
+            return
+        error = result.error or "clip extraction failed"
+        self.db.execute(
+            "UPDATE preview_sessions SET clip_status = 'failed', clip_error = ? WHERE id = ?",
+            (error, session_id),
+        )
+        for item_row in self.db.fetchall(
+            "SELECT * FROM items WHERE session_id = ? AND status NOT IN ('completed', 'failed', 'cancelled')",
+            (session_id,),
+        ):
+            item = self._row_to_item(item_row)
+            self._fail_item(item, item["stage_index"], f"clip extraction failed: {error}", None)
+            self._save_item(item)
+
+    def _handle_download_result(self, item_id: Any, result: ActionResult, now: float) -> None:
+        if not isinstance(item_id, str):
+            return
+        item = self._get_item(item_id)
+        if item is None:
+            # The record was deleted after cancelling; still remove the staging tree.
+            self._remove_tree(f"{WORK_ROOT}/work/downloads/{item_id}", allow_hidden=True)
+            return
+        if item["status"] != "downloading":
+            if item["status"] == "cancelled":
+                self._remove_tree(f"{WORK_ROOT}/work/downloads/{item_id}", allow_hidden=True)
+            return
+        if item["download_state"] == "cancelled":
+            self._remove_tree(f"{WORK_ROOT}/work/downloads/{item_id}", allow_hidden=True)
+            return
+        if result.ok:
+            staging = self._safe_work_path(
+                self.download_staging_rel(item_id, item["source_relpath"])
+            )
+            if staging is None or not staging.is_file():
+                self._fail_download(item, "download finished without producing the file", now)
+                return
+            dest = library_path(self.config.library_dir, item["source_relpath"])
+            if dest.exists() or dest.is_symlink():
+                # An external file appeared at the planned name while downloading.
+                new_rel = self._unique_download_relpath(
+                    PurePosixPath(item["source_relpath"]).stem or "download",
+                    exclude_item_id=item["id"],
+                )
+                item["source_relpath"] = new_rel
+                item["label"] = PurePosixPath(new_rel).name
+                dest = library_path(self.config.library_dir, new_rel)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staging, dest)
+            self._remove_tree(f"{WORK_ROOT}/work/downloads/{item_id}", allow_hidden=True)
+            item["download_state"] = "completed"
+            item["download_progress"] = 100.0
+            item["download_error"] = None
+            item["error"] = None
+            item["status"] = "queued"
+            self._save_item(item)
+            return
+        if result.error_kind == "cancelled":
+            # Pause keeps the staging tree for --continue; cancel was handled above.
+            return
+        self._fail_download(item, result.error or "download failed", now)
+
+    def _fail_download(self, item: dict[str, Any], error: str, now: float) -> None:
+        self._remove_tree(f"{WORK_ROOT}/work/downloads/{item['id']}", allow_hidden=True)
+        item["status"] = "failed"
+        item["download_state"] = "failed"
+        item["download_error"] = error
+        item["error"] = error
+        item["finished_at"] = now
+        self._save_item(item)
+
+    def handle_download_progress(self, item_id: str, percent: float) -> None:
+        if not isinstance(percent, (int, float)) or isinstance(percent, bool):
+            return
+        value = float(percent)
+        if not math.isfinite(value):
+            return
+        with self.db.transaction():
+            item = self._get_item(item_id)
+            if item is None or item["status"] != "downloading" or item["download_state"] != "pending":
+                return
+            new_percent = max(item["download_progress"], max(0.0, min(100.0, value)))
+            if new_percent == item["download_progress"]:
+                return
+            item["download_progress"] = new_percent
+            item["updated_at"] = self.now()
+            self._save_item(item)
+
+    # ------------------------------------------------------------------ desired owner selection
+
+    def _preview_clip_ready(self, item: dict[str, Any]) -> bool:
+        row = self.db.fetchone(
+            "SELECT clip_status FROM preview_sessions WHERE id = ?", (item.get("session_id"),)
+        )
+        return row is not None and row["clip_status"] == "ready"
+
+    def _select_desired(
+        self, now: float, settings: dict[str, Any], schedule: Schedule
+    ) -> dict[str, Any] | None:
+        previews = [
+            self._row_to_item(row)
+            for row in self.db.fetchall(
+                "SELECT * FROM items WHERE kind = 'preview' AND status NOT IN "
+                "('completed', 'failed', 'cancelled', 'paused') ORDER BY position, rowid"
+            )
+        ]
+        if previews:
+            head = previews[0]
+            if self._preview_clip_ready(head):
+                return head
+        for lane in ("priority", "normal"):
+            rows = self.db.fetchall(
+                "SELECT * FROM items WHERE kind = 'full' AND queue = ? AND status NOT IN "
+                "('completed', 'failed', 'cancelled', 'paused', 'downloading') "
+                "ORDER BY position, rowid",
+                (lane,),
+            )
+            for row in rows:
+                item = self._row_to_item(row)
+                index = item["stage_index"]
+                if index < len(item["stages_state"]) and self._stage_allowed(
+                    item, index, now, settings, schedule
+                ):
+                    return item
+        return None
+
+    def _find_executing_stage(self) -> tuple[dict[str, Any], int, dict[str, Any]] | None:
+        for row in self.db.fetchall("SELECT * FROM items ORDER BY rowid"):
+            item = self._row_to_item(row)
+            for index, stage in enumerate(item["stages_state"]):
+                if stage.get("block_slot") and stage["status"] in EXECUTING_STAGE_STATES:
+                    return item, index, stage
+        return None
+
+    # ------------------------------------------------------------------ tick
+
+    def tick(self) -> list[Action]:
+        actions: list[Action] = self._queued_actions
+        self._queued_actions = []
+        with self.db.transaction():
+            settings, schedule = self._settings_and_schedule()
+            now = self.now()
+
+            # Preview clip extraction.
+            for row in self.db.fetchall(
+                "SELECT * FROM preview_sessions WHERE clip_status = 'pending' ORDER BY created_at"
+            ):
+                session_id = row["id"]
+                self.db.execute(
+                    "UPDATE preview_sessions SET clip_status = 'preparing' WHERE id = ?",
+                    (session_id,),
+                )
+                source_path = library_path(self.config.library_dir, row["source_relpath"])
+                dest_path = self._safe_work_path(row["clip_relpath"])
+                if dest_path is None:
+                    self.db.execute(
+                        "UPDATE preview_sessions SET clip_status = 'failed', clip_error = ? "
+                        "WHERE id = ?",
+                        ("preview work path escapes the library", session_id),
+                    )
+                    continue
+                actions.append(
+                    Action(
+                        "extract_clip",
+                        ("extract_clip", session_id),
+                        {
+                            "session_id": session_id,
+                            "source": str(source_path),
+                            "dest": str(dest_path),
+                            "timestamp": row["timestamp"],
+                            "duration": row["duration"],
+                        },
+                    )
+                )
+
+            # URL downloads run into an item-specific staging directory.
+            for row in self.db.fetchall(
+                "SELECT * FROM items WHERE kind = 'full' AND status = 'downloading' "
+                "AND download_state = 'pending' ORDER BY rowid"
+            ):
+                item = self._row_to_item(row)
+                dest = self._safe_work_path(
+                    self.download_staging_rel(item["id"], item["source_relpath"])
+                )
+                if dest is None:
+                    self._fail_download(item, "download work path escapes the library", now)
+                    continue
+                actions.append(
+                    Action(
+                        "start_download",
+                        ("start_download", item["id"]),
+                        {
+                            "item_id": item["id"],
+                            "url": item["source_url"],
+                            "dest": str(dest),
+                        },
+                    )
+                )
+
+            # Worker cleanup/verification actions for any item/stage.
+            used_job_ids = sorted(
+                {
+                    stage.get("worker_job_id")
+                    for stage_row in self.db.fetchall("SELECT stages_state FROM items")
+                    for stage in json.loads(stage_row["stages_state"])
+                    if isinstance(stage.get("worker_job_id"), str) and stage.get("worker_job_id")
+                }
+            )
+            for row in self.db.fetchall("SELECT * FROM items ORDER BY rowid"):
+                item = self._row_to_item(row)
+                for index, stage in enumerate(item["stages_state"]):
+                    if stage["status"] == "cancelling" and stage.get("worker_job_id"):
+                        if now >= float(stage.get("retry_at") or 0.0):
+                            actions.append(self._stage_action("cancel", item, index, stage, settings))
+                    elif stage["status"] == "reconciling" and now >= float(
+                        stage.get("retry_at") or 0.0
+                    ):
+                        worker = item["pipeline_snapshot"]["stages"][index]["worker"]
+                        extra: dict[str, Any] = {}
+                        if stage.get("worker_job_id"):
+                            extra["job_id"] = stage["worker_job_id"]
+                        else:
+                            extra["payload"] = self._stage_payload(item, index, settings)
+                            extra["exclude_job_ids"] = used_job_ids
+                            current_url = self._worker_base_url(settings, worker)
+                            if current_url != self._stage_base_url(item, index, stage, settings):
+                                extra["fallback_base_url"] = current_url
+                        actions.append(
+                            self._stage_action("reconcile", item, index, stage, settings, **extra)
+                        )
+
+            # Reflect schedule eligibility in waiting_schedule states without starting anything.
+            for row in self.db.fetchall(
+                "SELECT * FROM items WHERE kind = 'full' AND status IN "
+                "('queued', 'waiting_schedule', 'preempted') ORDER BY rowid"
+            ):
+                item = self._row_to_item(row)
+                index = item["stage_index"]
+                if index >= len(item["stages_state"]):
+                    continue
+                allowed = self._stage_allowed(item, index, now, settings, schedule)
+                changed = False
+                if not allowed and item["status"] in ("queued", "preempted"):
+                    item["status"] = "waiting_schedule"
+                    changed = True
+                elif allowed and item["status"] == "waiting_schedule":
+                    item["status"] = "queued" if item["started_at"] is None else "preempted"
+                    changed = True
+                if changed:
+                    self._save_item(item)
+
+            desired = self._select_desired(now, settings, schedule)
+            desired_id = desired["id"] if desired else None
+
+            # Running items that are no longer the desired owner must yield.
+            for row in self.db.fetchall(
+                "SELECT * FROM items WHERE kind = 'full' AND status = 'running' ORDER BY rowid"
+            ):
+                other = self._row_to_item(row)
+                if other["id"] == desired_id:
+                    continue
+                index = other["stage_index"]
+                allowed = index < len(other["stages_state"]) and self._stage_allowed(
+                    other, index, now, settings, schedule
+                )
+                other["status"] = "preempted" if allowed else "waiting_schedule"
+                self._save_item(other)
+
+            executing = self._find_executing_stage()
+
+            if executing is not None:
+                item, index, stage = executing
+                if stage["status"] in ("cancelling", "reconciling", "submitting"):
+                    return actions
+
+                if item["id"] != desired_id and stage["status"] == "running":
+                    if now >= float(stage.get("retry_at") or 0.0):
+                        if item["status"] == "running":
+                            item["status"] = (
+                                "waiting_schedule"
+                                if not self._stage_allowed(item, index, now, settings, schedule)
+                                else "preempted"
+                            )
+                        stage["status"] = "suspending"
+                        stage["retry_at"] = 0.0
+                        stage["retry_count"] = 0
+                        stage["suspending_polls"] = 0
+                        stage["worker_offline"] = False
+                        stage["error"] = None
+                        actions.append(self._stage_action("suspend", item, index, stage, settings))
+                        self._save_item(item)
+                    return actions
+
+                if item["id"] == desired_id and stage["status"] == "running":
+                    if not self._stage_allowed(item, index, now, settings, schedule):
+                        if now >= float(stage.get("retry_at") or 0.0):
+                            if item["status"] == "running":
+                                item["status"] = "waiting_schedule"
+                            stage["status"] = "suspending"
+                            stage["retry_at"] = 0.0
+                            stage["retry_count"] = 0
+                            stage["worker_offline"] = False
+                            stage["error"] = None
+                            actions.append(self._stage_action("suspend", item, index, stage, settings))
+                            self._save_item(item)
+                        return actions
+                    if item["status"] != "running":
+                        item["status"] = "running"
+                        self._save_item(item)
+
+                if (
+                    stage["status"] in ("running", "suspending", "resuming")
+                    and stage.get("worker_job_id")
+                    and now >= float(stage.get("retry_at") or 0.0)
+                ):
+                    actions.append(self._stage_action("poll", item, index, stage, settings))
+                return actions
+
+            if desired is None:
+                return actions
+
+            item = desired
+            changed = False
+            if item["status"] == "queued":
+                item["status"] = "running"
+                changed = True
+
+            index = item["stage_index"]
+            if index >= len(item["stages_state"]):
+                self._fail_item(
+                    item, max(0, len(item["stages_state"]) - 1), "invalid stage index", settings
+                )
+                self._save_item(item)
+                return actions
+            stage = item["stages_state"][index]
+
+            if stage["status"] == "suspended":
+                if not self._stage_allowed(item, index, now, settings, schedule):
+                    if item["status"] != "waiting_schedule":
+                        item["status"] = "waiting_schedule"
+                        changed = True
+                elif now < float(stage.get("retry_at") or 0.0):
+                    if item["status"] != "running":
+                        item["status"] = "running"
+                        changed = True
+                else:
+                    item["status"] = "running"
+                    if item["started_at"] is None:
+                        item["started_at"] = now
+                    stage["status"] = "resuming"
+                    stage["block_slot"] = True
+                    stage["retry_at"] = 0.0
+                    stage["retry_count"] = 0
+                    stage["resume_polls"] = 0
+                    stage["worker_offline"] = False
+                    stage["error"] = None
+                    actions.append(self._stage_action("resume", item, index, stage, settings))
+                    changed = True
+
+            elif stage["status"] == "pending":
+                if not self._stage_allowed(item, index, now, settings, schedule):
+                    if item["status"] != "waiting_schedule":
+                        item["status"] = "waiting_schedule"
+                        changed = True
+                elif item["ready_at"] is not None and now < item["ready_at"]:
+                    if item["status"] != "running":
+                        item["status"] = "running"
+                        changed = True
+                elif now < float(stage.get("retry_at") or 0.0):
+                    if item["status"] != "running":
+                        item["status"] = "running"
+                        changed = True
+                else:
+                    if item["status"] != "running":
+                        item["status"] = "running"
+                        changed = True
+                    if item["started_at"] is None:
+                        item["started_at"] = now
+                    payload = self._stage_payload(item, index, settings)
+                    try:
+                        self._ensure_output_parent(payload["output_rel"], allow_hidden=True)
+                    except ValueError:
+                        self._fail_item(
+                            item, index, "output path escapes the library", settings
+                        )
+                        self._save_item(item)
+                        return actions
+                    stage["status"] = "submitting"
+                    stage["block_slot"] = True
+                    stage["base_url"] = payload["base_url"]
+                    stage["retry_at"] = 0.0
+                    stage["reconcile_attempts"] = 0
+                    stage["worker_offline"] = False
+                    stage["error"] = None
+                    actions.append(
+                        Action(
+                            "dispatch",
+                            ("dispatch", item["id"], index),
+                            {
+                                "item_id": item["id"],
+                                "stage_index": index,
+                                "base_url": payload["base_url"],
+                                "worker": payload["worker"],
+                                "payload": {
+                                    "input": payload["input"],
+                                    "output": payload["output"],
+                                    "options": payload["options"],
+                                },
+                            },
+                        )
+                    )
+                    changed = True
+
+            if changed:
+                self._save_item(item)
+        return actions
+
+    # ------------------------------------------------------------------ read helpers for state
+
+    def read_items(self) -> list[dict[str, Any]]:
+        return [self._row_to_item(row) for row in self.db.fetchall("SELECT * FROM items ORDER BY rowid")]
+
+    def read_preview_sessions(self) -> list[dict[str, Any]]:
+        return [
+            dict(row)
+            for row in self.db.fetchall("SELECT * FROM preview_sessions ORDER BY created_at DESC, rowid DESC")
+        ]

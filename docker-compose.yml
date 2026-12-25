@@ -1,0 +1,72 @@
+# Example topology for enhancia-server and the three enhancia workers.
+#
+# The shared media library is one host directory mounted into the server as
+# /library and into every worker as /input (read-only) plus /output (read-write).
+# The worker images must implement POST /jobs/{id}/suspend for preemption to work.
+#
+# Copy .env.example to .env or export the image variables to pin worker releases.
+
+services:
+  server:
+    build: .
+    image: enhancia-server:local
+    ports:
+      - "${ENHANCIA_PORT:-8090}:8090"
+    environment:
+      ENHANCIA_LIBRARY: /library
+      ENHANCIA_STATE: /state
+    volumes:
+      - ./data/library:/library
+      - server-state:/state
+    depends_on:
+      - realviformer
+      - flashvsrplus
+      - subtitleconverter
+
+  realviformer:
+    image: ${REALVIFORMER_IMAGE:-ghcr.io/erat-verbum/enhancia-realviformer:latest}
+    volumes:
+      - ./data/library:/input:ro
+      - ./data/library:/output
+      - realviformer-state:/state
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  flashvsrplus:
+    image: ${FLASHVSRPLUS_IMAGE:-ghcr.io/erat-verbum/enhancia-flashvsrplus:latest}
+    volumes:
+      - ./data/library:/input:ro
+      - ./data/library:/output
+      - flashvsrplus-state:/state
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  subtitleconverter:
+    image: ${SUBTITLECONVERTER_IMAGE:-ghcr.io/erat-verbum/enhancia-subtitle-converter:latest}
+    volumes:
+      - ./data/library:/input:ro
+      - ./data/library:/output
+      - subtitleconverter-state:/state
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  server-state:
+  realviformer-state:
+  flashvsrplus-state:
+  subtitleconverter-state:

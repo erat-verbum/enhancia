@@ -1,0 +1,13 @@
+.venv
+frontend/node_modules
+frontend/.svelte-kit
+data
+**/__pycache__
+**/*.pyc
+.pytest_cache
+tests
+e2e
+*.md
+.git
+.env
+enhancia_server/static

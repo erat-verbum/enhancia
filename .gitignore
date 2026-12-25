@@ -1,0 +1,11 @@
+.venv/
+data/
+.env
+frontend/node_modules/
+frontend/test-results/
+frontend/playwright-report/
+enhancia_server/static/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/

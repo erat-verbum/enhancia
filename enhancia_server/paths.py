@@ -1,0 +1,86 @@
+"""Library path safety, slugs and read-only browsing."""
+from __future__ import annotations
+
+import re
+import unicodedata
+from pathlib import Path, PurePosixPath
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+WORK_ROOT = ".enhancia"
+
+
+def normalize_relpath(value: str, *, allow_hidden: bool = False) -> str:
+    if not isinstance(value, str) or not value or "\x00" in value or "\\" in value:
+        raise ValueError("invalid library path")
+    path = PurePosixPath(value)
+    if path.is_absolute():
+        raise ValueError("library paths must be relative")
+    parts = [part for part in path.parts if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        raise ValueError("library path escapes the library")
+    if not allow_hidden and any(part.startswith(".") for part in parts):
+        raise ValueError("hidden paths are not directly accessible")
+    return "/".join(parts)
+
+
+def library_path(library_dir: Path, relpath: str, *, allow_hidden: bool = False) -> Path:
+    clean = normalize_relpath(relpath, allow_hidden=allow_hidden)
+    root = library_dir.resolve()
+    candidate = (root / clean).resolve()
+    if candidate != root and root not in candidate.parents:
+        raise ValueError("library path escapes the library")
+    return candidate
+
+
+def slugify(value: str, fallback: str = "item", max_length: int = 60) -> str:
+    text = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", text).strip("-").lower()
+    slug = slug[:max_length].strip("-")
+    return slug or fallback
+
+
+def source_slug_from_url(url: str) -> str:
+    parsed = urlsplit(url)
+    segment = unquote(PurePosixPath(parsed.path).name)
+    stem = segment.rsplit(".", 1)[0] if "." in segment else segment
+    slug = slugify(stem, fallback="")
+    if len(slug) < 2 or slug in {"watch", "video", "index", "download"}:
+        slug = slugify(parsed.netloc.split("@")[-1].split(":")[0], fallback="download")
+    return slug or "download"
+
+
+def is_mkv_name(name: str) -> bool:
+    return name.lower().endswith(".mkv")
+
+
+def browse_library(library_dir: Path, relpath: str = "") -> dict[str, Any]:
+    clean = "" if not relpath else normalize_relpath(relpath)
+    directory = library_dir.resolve() if not clean else library_path(library_dir, clean)
+    if not directory.is_dir():
+        raise ValueError("directory not found")
+    root = library_dir.resolve()
+    entries: list[dict[str, Any]] = []
+    for child in sorted(directory.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+        if child.name.startswith("."):
+            continue
+        try:
+            resolved = child.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved != root and root not in resolved.parents:
+            continue
+        if resolved.is_dir():
+            child_rel = f"{clean}/{child.name}" if clean else child.name
+            entries.append({"name": child.name, "relpath": child_rel, "type": "directory"})
+        elif resolved.is_file() and is_mkv_name(child.name):
+            child_rel = f"{clean}/{child.name}" if clean else child.name
+            entries.append(
+                {
+                    "name": child.name,
+                    "relpath": child_rel,
+                    "type": "file",
+                    "size": resolved.stat().st_size,
+                }
+            )
+    return {"path": clean, "entries": entries}
