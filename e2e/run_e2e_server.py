@@ -183,6 +183,20 @@ class AutoWorker:
                 self.active_id = None
 
 
+def make_fake_ytdlp(path: Path, seed: Path) -> None:
+    path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, shutil, sys\n"
+        "args = sys.argv[1:]\n"
+        "out = args[args.index('-o') + 1]\n"
+        "part = out + '.part'\n"
+        "print('ENHANCIA_PROGRESS= 50.0%', flush=True)\n"
+        f"shutil.copyfile({str(seed)!r}, part)\n"
+        "os.replace(part, out)\n"
+    )
+    path.chmod(0o755)
+
+
 def make_sample(path: Path) -> None:
     subprocess.run(
         [
@@ -221,10 +235,17 @@ def main() -> None:
     library.mkdir(parents=True)
     make_sample(library / "sample.mkv")
     (library / "second.mkv").write_bytes((library / "sample.mkv").read_bytes())
+    fake_ytdlp = root / "fake_ytdlp.py"
+    make_fake_ytdlp(fake_ytdlp, library / "sample.mkv")
 
     delay = float(os.environ.get("E2E_JOB_MS", "900")) / 1000
     workers = {wid: AutoWorker(library, delay) for wid in WORKER_IDS}
-    config = Config(library_dir=library, state_dir=state, tick_interval=0.05)
+    config = Config(
+        library_dir=library,
+        state_dir=state,
+        yt_dlp=str(fake_ytdlp),
+        tick_interval=0.05,
+    )
     app = create_app(config, static_dir=Path(__file__).resolve().parent.parent / "enhancia_server" / "static")
     engine = app.state.engine
     settings = engine.get_settings()

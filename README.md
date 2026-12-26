@@ -4,8 +4,9 @@ CPU-only orchestrator and browser GUI in front of the enhancia video workers
 (`enhancia-realviformer`, `enhancia-flashvsrplus`, `enhancia-subtitle-converter`).
 
 It owns named pipeline templates, normal/priority full-run queues, a preempting preview lane,
-time-window scheduling, URL downloads, a shared media library and a slider-based video comparison
-viewer. It submits jobs to workers over their HTTP APIs and never runs model inference itself.
+normal-queue time-window scheduling, URL downloads, browser uploads, a shared media library and a
+slider-based video comparison viewer. It submits jobs to workers over their HTTP APIs and never
+runs model inference itself.
 See [REQUIREMENTS.md](REQUIREMENTS.md) for the product contract and
 [SPECIFICATIONS.md](SPECIFICATIONS.md) for the technology choices.
 
@@ -63,6 +64,31 @@ For frontend work, run the backend on port 8090 and `npm run dev` in `frontend/`
 Docker Compose build args: `ENHANCIA_UID` and `ENHANCIA_GID` (default `1000`) set the container
 user IDs so bind-mounted host media stays writable.
 
+## Browser GUI
+
+- **Work** is the single active-and-history surface: Priority and Normal lanes with drag-and-drop
+  queue management, a Preview lane showing active preview sessions, and a compact finished
+  History list below. Rows open the URL-backed inspector drawer for details and queued-item
+  editing; secondary actions live in one menu per row.
+- **Media** has Library and Review tabs. **Library** browses the shared media tree, uploads MKVs
+  into `uploads/`, renames/deletes visible files, and launches full runs, previews, or comparison
+  from the selected file. **Review** shows a compact session switcher, candidate navigator,
+  browser proxy viewer, and a Compare action for the session; comparison switches sides inside
+  the shared viewer.
+- **Setup** has Pipelines and Schedule & Workers tabs. Pipelines manages templates; Schedule &
+  Workers manages worker endpoints, queue timing and the schedule (with schedule details hidden
+  while scheduling is off).
+
+The top bar keeps schedule, worker health and active counts visible on every view. Schedule and
+worker chips open status popovers with live details and settings links; a single **New work**
+button opens the unified Full run / Preview composer. Hash routes preserve the current view, tab,
+selected pipeline or preview session, library path/file, open compare pair, inspector item and
+composer across refresh and browser back/forward.
+
+On narrow/mobile screens the sidebar and status bar compact, lanes and panels stack vertically,
+the Review video viewer appears before the candidate list, status popovers stay anchored inside the
+viewport, and the composer and comparison viewer use the full screen.
+
 ## Shared library layout
 
 Paths are relative to the library root, which the server sees as `/library` and workers see as
@@ -70,14 +96,18 @@ Paths are relative to the library root, which the server sees as `/library` and 
 
 ```text
 downloads/<source-slug>.mkv                      URL downloads (automatic unique names)
+uploads/<filename>.mkv                           browser uploads (collision-safe names)
 <pipeline-slug>/outputs/<source-stem>.mkv        full-run outputs (never overwritten)
 previews/<session-id>/<config-slug>/<source-stem>.mkv   preview renders
 .enhancia/work/<item-id>/stage-<n>.mkv           intermediates, deleted when the item finishes
 .enhancia/work/sessions/<session-id>/input.mkv   extracted preview clips
 ```
 
-Sources are never modified. Existing outputs are never overwritten; name collisions get a
-` (2)`, ` (3)`… suffix (explicitly chosen output names are rejected with `409`).
+Sources are never edited or transcoded. The library browser can rename or delete visible MKV
+files; rename and delete are blocked while the file is used by active work, rename updates stored
+item/output/preview references, and hidden paths or symlinks cannot be managed. Existing outputs
+are never overwritten; name collisions get a ` (2)`, ` (3)`… suffix (explicitly chosen output
+names are rejected with `409`).
 
 ## Worker contract
 
@@ -127,16 +157,27 @@ zoom/pan. Arbitrary MKV/AV1 files are never handed directly to the browser.
 ## API overview
 
 - `GET /api/state`, `GET /api/events` — full JSON state snapshot and SSE updates.
-- `GET /api/library?path=...` — read-only library browser.
+- `GET /api/library?path=...` — library browser listing.
+- `PATCH /api/library/file` — rename a visible library MKV file (`path`, `name`).
+- `DELETE /api/library/file?path=...` — delete a visible library MKV file.
+- `POST /api/library/uploads?filename=...` — store a raw binary MKV upload in `uploads/` (optional
+  `source_name` chooses the stored filename) and return its relative path.
 - `POST/PUT/DELETE /api/pipelines[/{id}]` — pipeline templates.
-- `POST /api/items`, `PATCH/DELETE /api/items/{id}` — add/edit/delete items.
+- `POST /api/items`, `POST /api/items/upload`, `PATCH/DELETE /api/items/{id}` — add/edit/delete
+  items; upload accepts a raw binary MKV body with `filename`, `pipeline_id`, `queue` and optional
+  `output_name`/`source_name` query parameters. URL items and preview URL/upload sources also
+  accept an optional `source_name` to choose the stored library filename.
 - `POST /api/items/{id}/pause|resume|cancel|move|rerun` — item actions.
 - `POST /api/queues/{queue}/reorder` — reorder queued items.
 - `PUT /api/settings` — settings, schedule and worker URLs.
 - `POST /api/previews/sessions`, `POST /api/previews/sessions/{id}/candidates`,
-  `DELETE /api/previews/sessions/{id}` — preview sessions.
-- `POST /api/proxies`, `GET|HEAD /api/proxies/{id}` — generate/stream cached comparison proxies
-  (single-range aware).
+  `DELETE /api/previews/sessions/{id}` — preview sessions. A session takes either
+  `source_relpath` (library/uploaded/downloaded file) or `source_url` (downloaded into
+  `downloads/` before clip extraction).
+- `POST /api/proxies`, `POST /api/source-proxy`, `GET|HEAD /api/proxies/{id}` — generate and
+  stream cached browser-playable comparison/source proxies (single-range aware). Source proxies
+  cover a short window from a library source and return its full duration for the visual range
+  selector.
 
 Interactive OpenAPI docs are at `/docs`.
 

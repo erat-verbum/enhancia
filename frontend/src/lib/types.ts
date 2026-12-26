@@ -16,7 +16,6 @@ export interface WorkerSchema {
   id: WorkerId;
   label: string;
   default_url: string;
-  default_window_restricted: boolean;
   options: OptionSpec[];
 }
 
@@ -30,7 +29,6 @@ export interface WorkerStatus {
 export interface StageSpec {
   worker: WorkerId;
   options: Record<string, unknown>;
-  window_restricted: boolean;
 }
 
 export interface Pipeline {
@@ -52,7 +50,6 @@ export interface PipelineSnapshot {
 export interface StageState {
   index: number;
   worker: WorkerId;
-  window_restricted: boolean;
   status: string;
   percent: number;
   eta_seconds: number | null;
@@ -107,11 +104,19 @@ export interface PreviewCandidate {
 export interface PreviewSession {
   id: string;
   source_relpath: string;
+  source_url: string | null;
   timestamp: number;
   duration: number;
   clip_relpath: string;
-  clip_status: 'pending' | 'preparing' | 'ready' | 'failed';
+  clip_status:
+    | 'download_pending'
+    | 'downloading'
+    | 'pending'
+    | 'preparing'
+    | 'ready'
+    | 'failed';
   clip_error: string | null;
+  download_progress: number;
   created_at: string;
   candidates: PreviewCandidate[];
 }
@@ -134,7 +139,6 @@ export interface Settings {
   weekly_windows: WeeklyWindow[];
   skip_dates: string[];
   extra_windows: ExtraWindow[];
-  priority_bypass_windows: boolean;
   inter_stage_delay_seconds: number;
   workers: Record<string, string>;
 }
@@ -192,4 +196,11 @@ export interface CompareRequest {
   rightLabel: string;
   leftOffset?: number;
   rightOffset?: number;
+}
+
+export interface ActionMenuItem {
+  label: string;
+  onSelect: () => void;
+  disabled?: boolean;
+  danger?: boolean;
 }

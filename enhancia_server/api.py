@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from collections.abc import AsyncIterator, Iterator
@@ -21,7 +23,13 @@ from .db import Database
 from .engine import Engine
 from .errors import ConflictError, DomainError, NotFoundError
 from .media import MediaError, MediaTools
-from .paths import browse_library, library_path, normalize_relpath
+from .paths import (
+    WORK_ROOT,
+    browse_library,
+    library_path,
+    normalize_relpath,
+    validate_mkv_filename,
+)
 from .proxies import ProxyService
 from .runtime import HealthChecker, Runtime
 from .state import build_state
@@ -38,11 +46,17 @@ class PipelineUpdate(BaseModel):
     stages: list[dict[str, Any]] | None = None
 
 
+class LibraryRenameRequest(BaseModel):
+    path: str
+    name: str
+
+
 class ItemCreate(BaseModel):
     source: dict[str, Any]
     pipeline_id: str
     queue: Literal["normal", "priority"] = "normal"
     output_name: str | None = None
+    source_name: str | None = None
 
 
 class ItemPatch(BaseModel):
@@ -64,7 +78,9 @@ class ReorderRequest(BaseModel):
 
 
 class PreviewSessionCreate(BaseModel):
-    source_relpath: str
+    source_relpath: str | None = None
+    source_url: str | None = None
+    source_name: str | None = None
     timestamp: float = 0
     duration: float = 5
     candidates: list[dict[str, Any]]
@@ -84,6 +100,12 @@ class ProxyRequest(BaseModel):
     audio: Literal["left", "right", "none"] = "left"
     left_offset: float = 0
     right_offset: float = 0
+
+
+class SourceProxyRequest(BaseModel):
+    path: str
+    timestamp: float = 0
+    duration: float | None = None
 
 
 def _range_response(path: Path, request: Request, *, head: bool = False) -> Response:
@@ -154,6 +176,27 @@ def _range_response(path: Path, request: Request, *, head: bool = False) -> Resp
     return StreamingResponse(
         iterator(), status_code=status, media_type="video/mp4", headers=headers
     )
+
+
+async def _stream_upload(request: Request, library_dir: Path, filename: str) -> tuple[str, Path]:
+    filename = validate_mkv_filename(filename)
+    staging_rel = f"{WORK_ROOT}/work/uploads/{uuid.uuid4().hex}/upload.mkv"
+    staging_path = library_path(library_dir, staging_rel, allow_hidden=True)
+    try:
+        staging_path.parent.mkdir(parents=True, exist_ok=True)
+        written = 0
+        with staging_path.open("wb") as handle:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                written += len(chunk)
+                await asyncio.to_thread(handle.write, chunk)
+        if written == 0:
+            raise ValueError("uploaded file is empty")
+    except BaseException:
+        shutil.rmtree(staging_path.parent, ignore_errors=True)
+        raise
+    return staging_rel, staging_path
 
 
 def create_app(
@@ -244,6 +287,32 @@ def create_app(
     async def get_library(path: str = "") -> dict[str, Any]:
         return browse_library(config.library_dir, path)
 
+    @app.patch("/api/library/file")
+    async def rename_library_file(body: LibraryRenameRequest) -> dict[str, str]:
+        return await runtime.call(engine.rename_library_file, body.path, body.name)
+
+    @app.delete("/api/library/file", status_code=204)
+    async def delete_library_file(path: str) -> None:
+        await runtime.call(engine.delete_library_file, path)
+
+    @app.post("/api/library/uploads", status_code=201)
+    async def upload_library_file(
+        request: Request, filename: str, source_name: str | None = None
+    ) -> dict[str, str]:
+        if source_name is not None:
+            validate_mkv_filename(source_name.strip())
+        staging_rel, staging_path = await _stream_upload(request, config.library_dir, filename)
+        try:
+            relpath = await runtime.call(
+                engine.store_uploaded_file,
+                staging_relpath=staging_rel,
+                filename=filename,
+                source_name=source_name,
+            )
+            return {"relpath": relpath}
+        finally:
+            shutil.rmtree(staging_path.parent, ignore_errors=True)
+
     # ------------------------------------------------------------------ pipelines
 
     @app.post("/api/pipelines", status_code=201)
@@ -270,7 +339,33 @@ def create_app(
             pipeline_id=body.pipeline_id,
             queue=body.queue,
             output_name=body.output_name,
+            source_name=body.source_name,
         )
+
+    @app.post("/api/items/upload", status_code=201)
+    async def upload_item(
+        request: Request,
+        filename: str,
+        pipeline_id: str,
+        queue: Literal["normal", "priority"] = "normal",
+        output_name: str | None = None,
+        source_name: str | None = None,
+    ) -> dict[str, Any]:
+        if source_name is not None:
+            validate_mkv_filename(source_name.strip())
+        staging_rel, staging_path = await _stream_upload(request, config.library_dir, filename)
+        try:
+            return await runtime.call(
+                engine.add_uploaded_item,
+                staging_relpath=staging_rel,
+                filename=filename,
+                pipeline_id=pipeline_id,
+                queue=queue,
+                output_name=output_name,
+                source_name=source_name,
+            )
+        finally:
+            shutil.rmtree(staging_path.parent, ignore_errors=True)
 
     @app.patch("/api/items/{item_id}")
     async def patch_item(item_id: str, body: ItemPatch) -> dict[str, Any]:
@@ -324,6 +419,8 @@ def create_app(
         return await runtime.call(
             engine.create_preview_session,
             source_relpath=body.source_relpath,
+            source_url=body.source_url,
+            source_name=body.source_name,
             timestamp=body.timestamp,
             duration=body.duration,
             candidates=body.candidates,
@@ -356,6 +453,19 @@ def create_app(
             audio=body.audio,
             left_offset=body.left_offset,
             right_offset=body.right_offset,
+        )
+
+    @app.post("/api/source-proxy")
+    async def create_source_proxy(body: SourceProxyRequest) -> dict[str, Any]:
+        source_rel = normalize_relpath(body.path)
+        source = library_path(config.library_dir, source_rel)
+        if not source.is_file():
+            raise ValueError("source file was not found in the library")
+        duration = body.duration if body.duration is not None else config.proxy_cache_seconds
+        return await proxies.get_source_proxy(
+            source,
+            timestamp=body.timestamp,
+            duration=duration,
         )
 
     @app.api_route("/api/proxies/{proxy_id}", methods=["GET", "HEAD"])

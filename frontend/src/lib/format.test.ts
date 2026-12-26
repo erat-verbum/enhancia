@@ -31,10 +31,10 @@ describe('format helpers', () => {
 
   it('cleans undefined optional options from stages before sending to the API', () => {
     const stages = cleanStages([
-      { worker: 'subtitleconverter', window_restricted: false, options: { langs: undefined, workers: 8 } },
+      { worker: 'subtitleconverter', options: { langs: undefined, workers: 8 } },
     ]);
     expect(stages).toEqual([
-      { worker: 'subtitleconverter', window_restricted: false, options: { workers: 8 } },
+      { worker: 'subtitleconverter', options: { workers: 8 } },
     ]);
   });
 });

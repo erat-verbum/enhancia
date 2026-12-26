@@ -401,7 +401,6 @@ async def test_waiting_schedule_items_can_be_reordered_and_moved(env: Harness):
     moved = await env.client.post(f"/api/items/{c['id']}/move", json={"queue": "priority"})
     assert moved.status_code == 200, moved.text
     assert moved.json()["queue"] == "priority"
-    await env.update_settings(priority_bypass_windows=True)
     job = await active_job_for_item(env, "realviformer", c)
     env.workers["realviformer"].complete_job(job)
     await env.wait_status(c["id"], "completed")

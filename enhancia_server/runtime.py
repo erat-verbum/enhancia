@@ -108,10 +108,20 @@ class Runtime:
                 self.engine.handle_download_progress(item_id, percent)
             except Exception:
                 log.exception("error updating download progress")
+        elif kind == "preview_download_progress":
+            _, session_id, percent = message
+            try:
+                self.engine.handle_preview_download_progress(session_id, percent)
+            except Exception:
+                log.exception("error updating preview download progress")
 
     def _launch(self, action: Action) -> None:
-        if action.kind == "stop_download":
-            task = self._inflight.get(("start_download", action.payload.get("item_id")))
+        if action.kind in ("stop_download", "stop_preview_download"):
+            if action.kind == "stop_download":
+                key = ("start_download", action.payload.get("item_id"))
+            else:
+                key = ("start_preview_download", action.payload.get("session_id"))
+            task = self._inflight.get(key)
             if task is not None:
                 task.cancel()
             return
@@ -220,6 +230,14 @@ class Runtime:
                 self._queue.put_nowait(("download_progress", item_id, percent))
 
             await self.media.download(payload["url"], Path(payload["dest"]), progress)
+            return True
+        if kind == "start_preview_download":
+            session_id = payload["session_id"]
+
+            def preview_progress(percent: float) -> None:
+                self._queue.put_nowait(("preview_download_progress", session_id, percent))
+
+            await self.media.download(payload["url"], Path(payload["dest"]), preview_progress)
             return True
         raise RuntimeError(f"unknown action kind: {kind}")
 

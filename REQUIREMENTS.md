@@ -4,8 +4,8 @@
 of the enhancia workers (`enhancia-realviformer`, `enhancia-flashvsrplus`,
 `enhancia-subtitle-converter`). It owns pipeline templates, full-run queues (normal and priority),
 a preview lane, time-window scheduling, library inputs and before/after previews. It submits work
-to the workers over their HTTP control APIs and tracks their job state. It never modifies source
-media and never runs model inference itself.
+to the workers over their HTTP control APIs and tracks their job state. It never edits or
+transcodes source media content and never runs model inference itself.
 
 This draft records the agreed initial feature set. Worker-side changes needed to support
 preemption are specified under [Worker contract](#worker-contract).
@@ -15,26 +15,55 @@ preemption are specified under [Worker contract](#worker-contract).
 The server serves a single browser GUI and its JSON API on one port. Views update live without
 manual reload.
 
-- **Pipelines.** List, create, rename, delete and edit pipeline templates.
-- **Add.** Pick a source from the shared library or enter a URL, choose a pipeline, review the
-  generated output path and add the item.
-- **Queue.** Normal and priority lanes with drag-and-drop reordering, promote/demote between
-  lanes, item editing, live progress, current stage and wait reason (schedule, worker offline,
-  preemption, download).
-- **History.** Persistent list of finished full-run items with filters, per-stage details, timings
-  and errors, re-run and record deletion.
-- **Previews.** Create preview sessions with multiple candidate configurations, view renders and
-  compare any two versions in the slider viewer.
-- **Settings.** Time windows and exceptions, timezone, priority window bypass, inter-stage delay,
-  worker URLs and worker health status.
+- **Persistent shell.** Three navigation surfaces: **Work**, **Media** and **Setup**. The top bar
+  shows schedule state, worker health and active work; schedule and worker chips open status
+  popovers with next-opening details, live worker activity and settings shortcuts. A single
+  **New work** button opens the unified work composer. Hash routes preserve the current view,
+  tab, selected pipeline or preview session, library path/file, inspector item, open compare pair
+  and modal state across refresh and browser back/forward; legacy view routes map onto the new
+  surfaces. On narrow/mobile screens the sidebar and status bar compact, panels stack, the Review
+  player appears above its candidate list, status popovers stay inside the viewport, and modals and
+  the comparison viewer open full-screen.
+- **Work.** One page with active **Priority** and **Normal** queue lanes (drag-and-drop and
+  keyboard reordering, promote/demote, pause/resume/cancel, queued editing) and a **Preview**
+  lane showing active preview sessions with candidate progress (opening a session switches to
+  Media → Review). A compact **History** section below lists finished full runs with filters,
+  paths, errors, detail inspection in the shared drawer, comparison, re-run queue selection and
+  record deletion. Queue and history rows share one compact row/action-menu pattern; opening a
+  row uses the shared inspector drawer for timings, live stages, pipeline snapshot and queued
+  edits.
+- **Media.** Two tabs: **Library** and **Review**. Library is the shared media browser: browse
+  folders and files, upload an MKV into `uploads/`, rename/delete visible MKV files, and act on
+  the selected file (start full run, preview clip, or compare). Review lists preview sessions,
+  shows a candidate navigator, browser-playable proxy viewer for the original/completed render
+  and a Compare action; a compact session switcher replaces the rail when multiple sessions
+  exist. Starting a preview session opens the unified composer with a clip range and multiple
+  candidate configurations (library, uploaded or URL source). Pipeline inspection opens the
+  shared inspector drawer.
+- **Unified work composer.** One **New work** modal handles both Full run and Preview modes,
+  sharing source selection (library/upload/URL, optional filename), validation and Modal shell.
+  Full run adds pipeline, queue, output filename and predicted output; Preview adds clip range
+  and candidates. Successful submission closes the composer and navigates to Work or the new
+  Review session. Validation errors stay inline in the modal.
+- **Shared comparison viewer.** Library, Review and History compare actions all open the same
+  canvas comparison viewer, whose header selectors choose any two available videos; there are no
+  separate compare pickers in the page views.
+- **Inspector drawer.** Right-side drawer for item details, live stage status, editable queued
+  item metadata/output/pipeline and read-only pipeline snapshots, backed by the URL so refresh or
+  Back closes/restores it.
+- **Setup.** Two tabs: **Pipelines** and **Schedule & Workers**. Pipelines selects, creates,
+  renames, deletes and edits templates with unsaved-change state and a sticky save bar. Schedule
+  & Workers edits worker URLs, inter-stage delay, schedule toggle, timezone, windows, skip dates
+  and one-off openings; schedule detail fields are hidden while scheduling is disabled. The live
+  schedule summary and unsaved-change/save state remain visible.
 
 There is no authentication or TLS; the server is intended for a trusted internal network.
 
 ## Pipelines
 
 - **Named linear templates.** A pipeline is an ordered list of stages. Each stage targets one
-  supported worker type, carries options for that worker and has its own
-  `window_restricted` flag. A worker type may appear more than once.
+  supported worker type and carries options for that worker. A worker type may appear more than
+  once.
 - **Editing.** The editor adds, removes and reorders stages and edits their options. Each pipeline
   has a unique slug used in output paths; renaming the display name does not change the slug while
   items reference it.
@@ -42,8 +71,9 @@ There is no authentication or TLS; the server is intended for a trusted internal
   validation rules for the three initial worker types. Filling a stage renders a form for that
   worker type; invalid or unknown option keys are rejected. Adding another worker type requires
   updating the server.
-- **Window restriction default.** `window_restricted` defaults to on for RealViformer and
-  FlashVSR+ stages and off for subtitle-converter stages; it can be changed per stage.
+- **Queue-based time windows.** Scheduling is determined by the queue a pipeline item starts in,
+  not by its stages: every stage of a normal-queue item follows the time windows, while priority
+  and preview items ignore time windows entirely.
 - **Snapshot at enqueue.** Adding a full-run item captures the pipeline's stages, options and
   output naming as they are at that moment. Later template edits affect only items added later.
   History keeps each item's snapshot. Deleting a template does not affect queued, running or
@@ -58,13 +88,29 @@ the same host directory as `/input` (read-only) and `/output` (read-write), so a
 immediately visible as the next stage's input. The server translates library-relative paths to the
 workers' `/input` and `/output` paths when submitting.
 
-- **Local files.** The Add form browses the library read-only and selects an existing MKV source.
-  Source files are never modified.
-- **URL inputs.** yt-dlp-supported sites and direct HTTP(S) video links are accepted. Adding a URL
-  immediately starts a separate download task into `<library>/downloads/<source-slug>.mkv`
+- **Local files.** The Library view and full-run/preview source pickers browse the library and
+  select an existing MKV source. Source media content is never modified; library files can be
+  renamed or deleted only through explicit library-management actions.
+- **Library management.** The library browser can rename or delete any visible MKV file in the
+  library. Renames stay in the same folder, require a plain `.mkv` filename and never overwrite an
+  existing file; stored item source/output paths and preview-session source paths are updated to
+  follow the renamed file. Rename and delete are blocked while the file is used by an active item
+  or an active preview source/clip preparation. Hidden paths and symlinks cannot be managed.
+  Deleting a library file is explicit and leaves history records intact; a deleted source can no
+  longer be re-run.
+- **Browser uploads.** The Library view and unified work composer (full-run and preview modes) can
+  upload an MKV file from the browser. An optional source filename chooses the stored name;
+  otherwise the original filename is kept.
+  Uploaded files are stored as `<library>/uploads/<filename>.mkv` with collision-safe names, then
+  behave like any other local source. Aborted, empty or rejected uploads leave no file in the
+  library.
+- **URL inputs.** yt-dlp-supported sites and direct HTTP(S) video links are accepted. An optional
+  source filename chooses the stored name; otherwise it is derived from the URL. Adding a URL
+  immediately starts a separate download task into `<library>/downloads/<name>.mkv`
   (collision-safe), with progress, pause and cancel in the GUI. Downloads run at any time and are
   not governed by time windows. A failed download fails the item with a readable error. Once
-  downloaded, the file behaves like any local source and can be previewed.
+  downloaded, the file behaves like any local source and can be previewed. A preview session may
+  also target a URL directly, downloading the source into `downloads/` before clip extraction.
 - **Automatic naming.** Full-run outputs are written to
   `<library>/<pipeline-slug>/outputs/<source-stem>.mkv`. Existing files are never overwritten; a
   numeric suffix is added on collision. Preview renders use a separate top-level scheme described
@@ -111,8 +157,6 @@ workers' `/input` and `/output` paths when submitting.
 - **Preview precedence.** Preview renders bypass the full-run queues and time windows and preempt
   whatever full-run stage is running at the next safe checkpoint. Once the preview lane is empty,
   waiting priority work runs before normal work.
-- **Priority window bypass.** A global setting allows priority items to ignore time windows
-  (default off). Preview renders always ignore time windows.
 - **Item states.** `queued`, `downloading`, `waiting_schedule`, `running` (including inter-stage
   cooldown), `preempted`, `paused`, `completed`, `failed`, `cancelled`. Each item exposes its
   current stage index, per-stage state/progress/ETA, timestamps, error and wait reason.
@@ -131,38 +175,58 @@ workers' `/input` and `/output` paths when submitting.
 - **Weekly schedule.** An arbitrary number of recurring windows, each with selected days of the
   week and a local start/end time; a window may cross midnight (for example Mon–Fri
   23:00–07:00). A server timezone setting applies. The schedule is disabled by default; while
-  disabled, restricted stages run at any time. When enabled, at least one window is required.
-- **Date exceptions.** Individual calendar dates can be skipped (no restricted work on that date)
-  or given one-off extra windows. Holiday calendars beyond explicit exceptions are out of scope.
-- **Per-stage enforcement.** A window-restricted stage starts only while the current time is
-  inside an active window. If the window closes while the stage is running, the server suspends
-  it at the next safe checkpoint and marks the item `waiting_schedule`; the worker slot and GPU
-  are released. The stage resumes automatically from its checkpoint when the next window opens.
-- **Unrestricted work.** Stages without the flag (subtitle-converter by default) and URL
-  downloads run anytime. Priority items follow windows unless the bypass setting is enabled;
-  preview renders always bypass windows.
+  disabled, normal-queue stages run at any time. When enabled, at least one window is required.
+- **Date exceptions.** Individual calendar dates can be skipped (no normal-queue work on that
+  date) or given one-off extra windows. Holiday calendars beyond explicit exceptions are out of scope.
+- **Normal-queue enforcement.** Every stage of a normal-queue item starts only while the current
+  time is inside an active window. If the window closes while a stage is running, the server
+  suspends it at the next safe checkpoint and marks the item `waiting_schedule`; the worker slot
+  and GPU are released. The stage resumes automatically from its checkpoint when the next window
+  opens. If the window has closed between stages, the next stage waits before submitting.
+- **Unrestricted queues and downloads.** Priority items, preview renders (including all their
+  stages) and URL downloads run anytime and ignore time windows completely.
 
 ## Previews
 
-- **Preview session.** A session targets one library source (local or downloaded), a timestamp
-  and a clip duration (default 5 seconds, maximum 30 seconds). The server extracts the clip with
-  ffmpeg into its work area and feeds it through each candidate configuration.
+- **Preview session.** A session targets one library source (local, uploaded or downloaded), a
+  timestamp and a clip duration (default 5 seconds, maximum 30 seconds). The GUI lets the user
+  browse the library, upload an MKV file, or enter a URL for the source. Uploaded sources are
+  stored under `uploads/`; URL sources download into `downloads/` first with visible progress
+  before ffmpeg extracts the clip into the session work area and feeds it to each candidate. Both
+  uploaded and URL preview sources accept an optional source filename for the stored library
+  file.
+  Deleting a session during its source download cancels the download without leaving a file.
+- **Visual clip range.** For library and uploaded sources the GUI shows a browser-playable source
+  preview and a full-duration timeline with a highlighted selection, draggable start/end handles
+  and a movable range. Moving the range updates the start timestamp and clip duration fields and
+  reloads the preview window; the preview plays the currently selected clip.
 - **Candidate configurations.** Each session can hold several labelled candidates. A candidate is
   either an existing named pipeline or an ad-hoc combination of stages and options for the same
   built-in worker types. Each candidate becomes one preview render item processed by the preview
-  lane, sequentially through its stages, stopping on failure.
+  lane, sequentially through its stages, stopping on failure. Each render shows the name of the
+  pipeline snapshot it used; clicking it opens the snapshotted stages and options.
 - **Preview outputs.** Renders are written to
   `<library>/previews/<session-id>/<config-slug>/<source-stem>.mkv`, with collision-safe naming.
   Preview files and sessions are kept until manually deleted in the GUI; deleting a session
   removes its preview files and records but never touches full-run outputs or source files.
 - **Comparison viewer.** Two synchronized videos are overlaid with a draggable vertical divider:
   the original (or first selection) on the left, the comparison output on the right. Both stay in
-  lockstep through play/pause, seek and frame-step. A shared zoom/pan control moves both views
-  together for detail inspection, audio can be taken from one side or muted, and the view can go
-  fullscreen.
+  lockstep through play/pause, seek, frame-step and optional loop playback. A shared zoom/pan
+  control moves both views together for detail inspection, audio can be taken from one side or
+  muted, and the view can go fullscreen. Comparison proxies encode each side at the display
+  resolution of the highest-resolution input with Lanczos scaling, so upscaled previews keep their
+  full detail when compared or zoomed. Proxy duration follows the video stream, ignoring subtitle
+  tail packets that would otherwise freeze one side at the end. The viewer keeps the last drawn
+  frame visible while seeking, looping or loading a new proxy window to avoid black-screen flicker.
 - **Choosing comparisons.** Any two available videos can be compared: Original vs a candidate,
   two candidates (A vs B), or Original vs a completed full-run output at any timestamp. The same
-  viewer is used for previews and finished outputs.
+  viewer is used for previews and finished outputs. The compare popup has left and right selectors
+  so choices can be changed without closing it; option and selected labels include the pipeline
+  name used for each preview render or output. Switching selections keeps the current playback
+  position, play/pause state, zoom, pan, divider and loop setting (timing falls back to the start
+  only when the new comparison is shorter than the current position). Loop playback cycles the
+  full comparison from start to finish: after switching mid-playback, playback wraps back to the
+  beginning of the clip at the end instead of looping only the remaining proxy window.
 
 ## Worker contract
 
@@ -218,9 +282,10 @@ REQUIREMENTS.md) plus the additions below. Each worker type is configured by its
 - **Default tests.** Run on every push without a GPU, using fake worker HTTP servers. They cover
   pipeline editing, option validation and snapshots, output naming and folder layout, normal and
   priority ordering, lane precedence, preemption and resume position, item editing locks, pause/
-  cancel/delete, time windows including midnight crossing and date exceptions, per-stage
-  restriction and priority bypass, preview sessions and scheduling, indefinite worker offline
-  retries, restart reconciliation and cleanup.
+  cancel/delete, time windows including midnight crossing and date exceptions, queue-based
+  schedule enforcement (normal all stages vs priority/preview bypass), preview sessions and
+  scheduling, indefinite worker offline retries, browser uploads, preview URL sourcing, restart
+  reconciliation and cleanup.
 - **GPU integration tests.** Run manually before release against the three worker containers on
   a GPU host: a multi-stage pipeline, preempting a running upscaler with a priority item and a
   preview render, suspension at a chunk boundary and resume, schedule pause/resume, URL download
@@ -231,9 +296,9 @@ REQUIREMENTS.md) plus the additions below. Each worker type is configured by its
 - Running more than one full-run pipeline item in parallel, or multiple preview renders at once.
 - Authentication, TLS or multi-tenancy.
 - Branching, conditional or DAG pipelines.
-- Uploading files through the browser; inputs come from the library or URLs only.
 - Worker types beyond the three built-in schemas.
 - Changing worker model, encoding, media or verification behavior beyond the preemption
   capability.
-- Editing or transcoding source media or deleting library files from history.
+- Editing or transcoding source media content, or automatically deleting library files when
+  history records or preview sessions are removed.
 - Holiday calendars or scheduling rules beyond weekly windows and explicit date exceptions.

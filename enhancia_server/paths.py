@@ -54,6 +54,24 @@ def is_mkv_name(name: str) -> bool:
     return name.lower().endswith(".mkv")
 
 
+def validate_mkv_filename(name: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or name in (".", "..")
+        or name.startswith(".")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        or len(name.encode("utf-8")) > 200
+    ):
+        raise ValueError("filename must be a plain MKV filename")
+    if not is_mkv_name(name):
+        raise ValueError("file must be an MKV file")
+    return name
+
+
 def browse_library(library_dir: Path, relpath: str = "") -> dict[str, Any]:
     clean = "" if not relpath else normalize_relpath(relpath)
     directory = library_dir.resolve() if not clean else library_path(library_dir, clean)

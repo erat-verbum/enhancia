@@ -24,6 +24,7 @@ from .paths import (
     normalize_relpath,
     slugify,
     source_slug_from_url,
+    validate_mkv_filename,
 )
 from .settings import default_settings, normalize_settings
 from .timewindows import Schedule, parse_schedule, schedule_allows
@@ -105,7 +106,7 @@ class Engine:
         row = self.db.fetchone("SELECT value FROM settings WHERE key = 'app'")
         stored = json.loads(row["value"]) if row else {}
         merged = default_settings()
-        merged.update(stored)
+        merged.update({key: value for key, value in stored.items() if key in merged})
         merged["workers"] = {**default_settings()["workers"], **stored.get("workers", {})}
         return merged
 
@@ -125,11 +126,13 @@ class Engine:
         now = self.now()
         with self.db.transaction():
             for session in self.db.fetchall(
-                "SELECT * FROM preview_sessions WHERE clip_status = 'preparing'"
+                "SELECT * FROM preview_sessions "
+                "WHERE clip_status IN ('preparing', 'downloading')"
             ):
+                status = "pending" if session["clip_status"] == "preparing" else "download_pending"
                 self.db.execute(
-                    "UPDATE preview_sessions SET clip_status = 'pending' WHERE id = ?",
-                    (session["id"],),
+                    "UPDATE preview_sessions SET clip_status = ?, clip_error = NULL WHERE id = ?",
+                    (status, session["id"]),
                 )
             for row in self.db.fetchall("SELECT * FROM items"):
                 item = self._row_to_item(row)
@@ -163,7 +166,7 @@ class Engine:
         if work is None or work.is_symlink() or not work.is_dir():
             return
         for child in work.iterdir():
-            if child.name in ("sessions", "downloads"):
+            if child.name in ("sessions", "downloads", "uploads"):
                 continue
             if child.is_symlink():
                 child.unlink(missing_ok=True)
@@ -200,12 +203,18 @@ class Engine:
                 ] in ("pending", "paused")
                 if not active_download:
                     shutil.rmtree(child, ignore_errors=True)
+        uploads_dir = self._safe_work_path(f"{WORK_ROOT}/work/uploads")
+        if uploads_dir is not None and uploads_dir.is_dir() and not uploads_dir.is_symlink():
+            shutil.rmtree(uploads_dir, ignore_errors=True)
 
     # ------------------------------------------------------------------ row helpers
 
     def _row_to_item(self, row: Any) -> dict[str, Any]:
         item = dict(row)
         item["pipeline_snapshot"] = json.loads(item["pipeline_snapshot"])
+        item["pipeline_snapshot"]["stages"] = self._clean_stage_specs(
+            item["pipeline_snapshot"].get("stages", [])
+        )
         item["stages_state"] = json.loads(item["stages_state"])
         return item
 
@@ -288,12 +297,28 @@ class Engine:
             ),
         )
 
+    @staticmethod
+    def _clean_stage_specs(stages: Any) -> list[dict[str, Any]]:
+        if not isinstance(stages, list):
+            return []
+        cleaned: list[dict[str, Any]] = []
+        for stage in stages:
+            if isinstance(stage, dict):
+                cleaned.append(
+                    {
+                        key: value
+                        for key, value in stage.items()
+                        if key != "window_restricted"
+                    }
+                )
+        return cleaned
+
     def _pipeline_from_row(self, row: Any) -> dict[str, Any]:
         return {
             "id": row["id"],
             "slug": row["slug"],
             "name": row["name"],
-            "stages": json.loads(row["stages"]),
+            "stages": self._clean_stage_specs(json.loads(row["stages"])),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -321,6 +346,10 @@ class Engine:
     @staticmethod
     def session_clip_rel(session_id: str) -> str:
         return f"{WORK_ROOT}/work/sessions/{session_id}/input.mkv"
+
+    @staticmethod
+    def preview_download_staging_rel(session_id: str) -> str:
+        return f"{WORK_ROOT}/work/sessions/{session_id}/source.mkv"
 
     @staticmethod
     def download_staging_rel(item_id: str, source_relpath: str) -> str:
@@ -399,16 +428,68 @@ class Engine:
         if row is not None or library_path(self.config.library_dir, rel).exists():
             raise ConflictError(f"output path already in use: {rel}")
 
-    def _unique_download_relpath(self, slug: str, *, exclude_item_id: str | None = None) -> str:
-        stem = slug or "download"
+    @staticmethod
+    def _validated_source_name(source_name: Any) -> str:
+        if not isinstance(source_name, str):
+            raise ValueError("source_name must be a string")
+        return validate_mkv_filename(source_name.strip())
+
+    def _unique_download_filename(
+        self,
+        filename: str,
+        *,
+        exclude_item_id: str | None = None,
+        exclude_session_id: str | None = None,
+    ) -> str:
         number = 1
         while True:
-            name = f"{stem}.mkv" if number == 1 else f"{stem} ({number}).mkv"
+            name = (
+                filename
+                if number == 1
+                else f"{filename[:-4]} ({number}){filename[-4:]}"
+            )
             rel = f"downloads/{name}"
             row = self.db.fetchone(
                 "SELECT 1 FROM items WHERE source_relpath = ? AND id <> ? "
                 "AND status NOT IN ('cancelled', 'failed')",
                 (rel, exclude_item_id or ""),
+            )
+            session_row = self.db.fetchone(
+                "SELECT 1 FROM preview_sessions WHERE source_relpath = ? AND id <> ?",
+                (rel, exclude_session_id or ""),
+            )
+            if (
+                row is None
+                and session_row is None
+                and not library_path(self.config.library_dir, rel).exists()
+            ):
+                return rel
+            number += 1
+
+    def _unique_download_relpath(
+        self,
+        slug: str,
+        *,
+        exclude_item_id: str | None = None,
+        exclude_session_id: str | None = None,
+    ) -> str:
+        return self._unique_download_filename(
+            f"{slug or 'download'}.mkv",
+            exclude_item_id=exclude_item_id,
+            exclude_session_id=exclude_session_id,
+        )
+
+    def _unique_upload_relpath(self, filename: str) -> str:
+        number = 1
+        while True:
+            name = (
+                filename
+                if number == 1
+                else f"{filename[:-4]} ({number}){filename[-4:]}"
+            )
+            rel = f"uploads/{name}"
+            row = self.db.fetchone(
+                "SELECT 1 FROM items WHERE source_relpath = ?", (rel,)
             )
             if row is None and not library_path(self.config.library_dir, rel).exists():
                 return rel
@@ -525,6 +606,52 @@ class Engine:
 
     # ------------------------------------------------------------------ add / edit / move items
 
+    def _prepare_full_item(
+        self,
+        pipeline: dict[str, Any],
+        *,
+        source_relpath: str,
+        source_url: str | None,
+        queue: str,
+        output_name: str | None,
+        status: str,
+        download_state: str,
+        now: float,
+    ) -> dict[str, Any]:
+        snapshot = self._snapshot_from_pipeline(pipeline)
+        candidate = self._default_output_relpath(pipeline["slug"], source_relpath, output_name)
+        if output_name is not None:
+            self._ensure_free_relpath(candidate)
+            output_relpath = candidate
+        else:
+            output_relpath = self._unique_relpath(candidate)
+        self._ensure_output_parent(output_relpath)
+        return {
+            "id": _new_id("item"),
+            "kind": "full",
+            "session_id": None,
+            "label": PurePosixPath(source_relpath).name,
+            "source_relpath": source_relpath,
+            "source_url": source_url,
+            "queue": queue,
+            "position": self._tail_position("queue", queue, "full"),
+            "pipeline_slug": snapshot["slug"],
+            "pipeline_snapshot": snapshot,
+            "output_relpath": output_relpath,
+            "status": status,
+            "stage_index": 0,
+            "stages_state": _new_stage_states(len(snapshot["stages"])),
+            "ready_at": None,
+            "error": None,
+            "download_state": download_state,
+            "download_progress": 0.0,
+            "download_error": None,
+            "created_at": now,
+            "started_at": None,
+            "finished_at": None,
+            "updated_at": now,
+        }
+
     def add_item(
         self,
         *,
@@ -532,6 +659,7 @@ class Engine:
         pipeline_id: str,
         queue: str = "normal",
         output_name: str | None = None,
+        source_name: str | None = None,
     ) -> dict[str, Any]:
         if queue not in ("normal", "priority"):
             raise ValueError("queue must be normal or priority")
@@ -540,10 +668,11 @@ class Engine:
         now = self.now()
         with self.db.transaction():
             pipeline = self._require_pipeline(pipeline_id)
-            snapshot = self._snapshot_from_pipeline(pipeline)
             kind = source.get("type")
             source_url: str | None = None
             if kind == "local":
+                if source_name is not None:
+                    raise ValueError("source_name is only supported for URL sources")
                 rel = normalize_relpath(source.get("path", ""))
                 if not is_mkv_name(rel):
                     raise ValueError("source must be an MKV file")
@@ -560,46 +689,186 @@ class Engine:
                 ):
                     raise ValueError("url must start with http:// or https://")
                 source_url = url.strip()
-                source_relpath = self._unique_download_relpath(source_slug_from_url(source_url))
+                if source_name is not None:
+                    source_relpath = self._unique_download_filename(
+                        self._validated_source_name(source_name)
+                    )
+                else:
+                    source_relpath = self._unique_download_relpath(
+                        source_slug_from_url(source_url)
+                    )
                 status = "downloading"
                 download_state = "pending"
             else:
                 raise ValueError("source type must be local or url")
 
-            candidate = self._default_output_relpath(pipeline["slug"], source_relpath, output_name)
-            if output_name is not None:
-                self._ensure_free_relpath(candidate)
-                output_relpath = candidate
-            else:
-                output_relpath = self._unique_relpath(candidate)
-            self._ensure_output_parent(output_relpath)
-            item_id = _new_id("item")
-            item = {
-                "id": item_id,
-                "kind": "full",
-                "session_id": None,
-                "label": PurePosixPath(source_relpath).name,
-                "source_relpath": source_relpath,
-                "source_url": source_url,
-                "queue": queue,
-                "position": self._tail_position("queue", queue, "full"),
-                "pipeline_slug": snapshot["slug"],
-                "pipeline_snapshot": snapshot,
-                "output_relpath": output_relpath,
-                "status": status,
-                "stage_index": 0,
-                "stages_state": _new_stage_states(len(snapshot["stages"])),
-                "ready_at": None,
-                "error": None,
-                "download_state": download_state,
-                "download_progress": 0.0,
-                "download_error": None,
-                "created_at": now,
-                "started_at": None,
-                "finished_at": None,
-                "updated_at": now,
-            }
+            item = self._prepare_full_item(
+                pipeline,
+                source_relpath=source_relpath,
+                source_url=source_url,
+                queue=queue,
+                output_name=output_name,
+                status=status,
+                download_state=download_state,
+                now=now,
+            )
             self._insert_item(item)
+        return item
+
+    def _require_upload_staging(self, staging_relpath: str) -> Path:
+        if not isinstance(staging_relpath, str) or not staging_relpath.startswith(
+            f"{WORK_ROOT}/work/uploads/"
+        ):
+            raise ValueError("uploaded file is missing")
+        staging = self._safe_work_path(staging_relpath)
+        raw_staging = self.config.library_dir / staging_relpath
+        if staging is None or raw_staging.is_symlink() or not staging.is_file():
+            raise ValueError("uploaded file is missing")
+        return staging
+
+    def store_uploaded_file(
+        self, *, staging_relpath: str, filename: str, source_name: str | None = None
+    ) -> str:
+        filename = validate_mkv_filename(filename)
+        target_name = (
+            self._validated_source_name(source_name) if source_name is not None else filename
+        )
+        staging = self._require_upload_staging(staging_relpath)
+        while True:
+            upload_rel = self._unique_upload_relpath(target_name)
+            destination = library_path(self.config.library_dir, upload_rel)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(staging, destination)
+            except FileExistsError:
+                continue
+            break
+        os.unlink(staging)
+        return upload_rel
+
+    def _managed_library_file(self, path_value: Any) -> tuple[str, Path]:
+        rel = normalize_relpath(path_value or "")
+        if not is_mkv_name(rel):
+            raise ValueError("library file must be an MKV file")
+        raw_path = self.config.library_dir / rel
+        if raw_path.is_symlink():
+            raise ValueError("symlinked library files cannot be managed")
+        path = library_path(self.config.library_dir, rel)
+        if not path.is_file():
+            raise NotFoundError("library file not found")
+        return rel, path
+
+    def _library_file_in_use(self, rel: str) -> bool:
+        item = self.db.fetchone(
+            "SELECT 1 FROM items WHERE status NOT IN ('completed', 'failed', 'cancelled') "
+            "AND (source_relpath = ? OR output_relpath = ?) LIMIT 1",
+            (rel, rel),
+        )
+        if item is not None:
+            return True
+        session = self.db.fetchone(
+            "SELECT 1 FROM preview_sessions WHERE source_relpath = ? AND clip_status IN "
+            "('download_pending', 'downloading', 'pending', 'preparing') LIMIT 1",
+            (rel,),
+        )
+        return session is not None
+
+    def rename_library_file(self, path_value: Any, new_name: Any) -> dict[str, str]:
+        old_rel, old_path = self._managed_library_file(path_value)
+        clean_name = validate_mkv_filename(new_name)
+        parent = str(PurePosixPath(old_rel).parent)
+        new_rel = f"{parent}/{clean_name}" if parent != "." else clean_name
+        if new_rel == old_rel:
+            return {"relpath": old_rel}
+        with self.db.transaction():
+            if self._library_file_in_use(old_rel):
+                raise ConflictError("file is in use by active work")
+            new_path = library_path(self.config.library_dir, new_rel)
+            if new_path.exists() or new_path.is_symlink():
+                raise ConflictError(f"a file already exists at {new_rel}")
+            reserved_item = self.db.fetchone(
+                "SELECT 1 FROM items WHERE source_relpath = ? OR output_relpath = ? LIMIT 1",
+                (new_rel, new_rel),
+            )
+            reserved_session = self.db.fetchone(
+                "SELECT 1 FROM preview_sessions WHERE source_relpath = ? LIMIT 1",
+                (new_rel,),
+            )
+            if reserved_item is not None or reserved_session is not None:
+                raise ConflictError(f"path is already reserved: {new_rel}")
+            self.db.execute(
+                "UPDATE items SET source_relpath = ?, label = ? WHERE source_relpath = ?",
+                (new_rel, PurePosixPath(new_rel).name, old_rel),
+            )
+            self.db.execute(
+                "UPDATE items SET output_relpath = ? WHERE output_relpath = ?",
+                (new_rel, old_rel),
+            )
+            self.db.execute(
+                "UPDATE preview_sessions SET source_relpath = ? WHERE source_relpath = ?",
+                (new_rel, old_rel),
+            )
+            try:
+                os.link(old_path, new_path)
+            except FileExistsError as exc:
+                raise ConflictError(f"a file already exists at {new_rel}") from exc
+            try:
+                os.unlink(old_path)
+            except Exception:
+                new_path.unlink(missing_ok=True)
+                raise
+        return {"relpath": new_rel}
+
+    def delete_library_file(self, path_value: Any) -> None:
+        rel, path = self._managed_library_file(path_value)
+        with self.db.transaction():
+            if self._library_file_in_use(rel):
+                raise ConflictError("file is in use by active work")
+            try:
+                path.unlink()
+            except FileNotFoundError as exc:
+                raise NotFoundError("library file not found") from exc
+
+    def add_uploaded_item(
+        self,
+        *,
+        staging_relpath: str,
+        filename: str,
+        pipeline_id: str,
+        queue: str = "normal",
+        output_name: str | None = None,
+        source_name: str | None = None,
+    ) -> dict[str, Any]:
+        if queue not in ("normal", "priority"):
+            raise ValueError("queue must be normal or priority")
+        filename = validate_mkv_filename(filename)
+        target_name = (
+            self._validated_source_name(source_name) if source_name is not None else filename
+        )
+        now = self.now()
+        with self.db.transaction():
+            pipeline = self._require_pipeline(pipeline_id)
+            staging = self._require_upload_staging(staging_relpath)
+            upload_rel = self._unique_upload_relpath(target_name)
+            destination = library_path(self.config.library_dir, upload_rel)
+            item = self._prepare_full_item(
+                pipeline,
+                source_relpath=upload_rel,
+                source_url=None,
+                queue=queue,
+                output_name=output_name,
+                status="queued",
+                download_state="none",
+                now=now,
+            )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            os.link(staging, destination)
+            os.unlink(staging)
+            try:
+                self._insert_item(item)
+            except Exception:
+                destination.unlink(missing_ok=True)
+                raise
         return item
 
     def edit_item(
@@ -913,17 +1182,37 @@ class Engine:
     def create_preview_session(
         self,
         *,
-        source_relpath: Any,
+        source_relpath: Any = None,
+        source_url: Any = None,
+        source_name: Any = None,
         timestamp: Any = 0,
         duration: Any = PREVIEW_DEFAULT_DURATION,
         candidates: Any,
     ) -> dict[str, Any]:
-        rel = normalize_relpath(source_relpath or "")
-        if not is_mkv_name(rel):
-            raise ValueError("preview source must be an MKV file")
-        source_path = library_path(self.config.library_dir, rel)
-        if not source_path.is_file():
-            raise ValueError("preview source file was not found")
+        if isinstance(source_url, str) and source_url.strip():
+            if isinstance(source_relpath, str) and source_relpath.strip():
+                raise ValueError("provide either source_relpath or source_url, not both")
+            url = source_url.strip()
+            if not (url.startswith("http://") or url.startswith("https://")):
+                raise ValueError("url must start with http:// or https://")
+            if source_name is not None:
+                rel = self._unique_download_filename(
+                    self._validated_source_name(source_name)
+                )
+            else:
+                rel = self._unique_download_relpath(source_slug_from_url(url))
+            initial_clip_status = "download_pending"
+        else:
+            if source_name is not None:
+                raise ValueError("source_name is only supported with source_url")
+            source_url = None
+            rel = normalize_relpath(source_relpath or "")
+            if not is_mkv_name(rel):
+                raise ValueError("preview source must be an MKV file")
+            source_path = library_path(self.config.library_dir, rel)
+            if not source_path.is_file():
+                raise ValueError("preview source file was not found")
+            initial_clip_status = "pending"
         if isinstance(timestamp, bool) or isinstance(duration, bool):
             raise ValueError("timestamp and duration must be numbers")
         try:
@@ -959,9 +1248,10 @@ class Engine:
                 )
                 prepared.append((label, slug, item["id"]))
             self.db.execute(
-                "INSERT INTO preview_sessions(id, source_relpath, timestamp, duration, clip_relpath, "
-                "clip_status, clip_error, created_at) VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?)",
-                (session_id, rel, ts, dur, clip_rel, now),
+                "INSERT INTO preview_sessions(id, source_relpath, source_url, timestamp, duration, "
+                "clip_relpath, clip_status, clip_error, download_progress, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, ?)",
+                (session_id, rel, source_url, ts, dur, clip_rel, initial_clip_status, now),
             )
             for label, slug, item_id in prepared:
                 self.db.execute(
@@ -1029,6 +1319,7 @@ class Engine:
                 raise NotFoundError("preview session not found")
             if row["clip_status"] == "preparing":
                 raise ConflictError("clip extraction is still running")
+            download_active = row["clip_status"] in ("download_pending", "downloading")
             items = [
                 self._row_to_item(item_row)
                 for item_row in self.db.fetchall(
@@ -1048,6 +1339,14 @@ class Engine:
             self.db.execute("DELETE FROM items WHERE session_id = ?", (session_id,))
             self.db.execute("DELETE FROM preview_candidates WHERE session_id = ?", (session_id,))
             self.db.execute("DELETE FROM preview_sessions WHERE id = ?", (session_id,))
+            if download_active:
+                self._queued_actions.append(
+                    Action(
+                        "stop_preview_download",
+                        ("stop_preview_download", session_id),
+                        {"session_id": session_id},
+                    )
+                )
         for item in items:
             self._cleanup_item_work(item["id"])
         self._remove_tree(f"previews/{session_id}")
@@ -1067,12 +1366,9 @@ class Engine:
         settings: dict[str, Any],
         schedule: Schedule,
     ) -> bool:
-        if item["kind"] == "preview":
-            return True
-        stages = item["pipeline_snapshot"]["stages"]
-        if stage_index >= len(stages) or not stages[stage_index].get("window_restricted", False):
-            return True
-        if item["queue"] == "priority" and settings.get("priority_bypass_windows", False):
+        # Preview renders and the priority queue ignore time windows completely.
+        # Every stage of a normal-queue full run follows the schedule.
+        if item["kind"] == "preview" or item.get("queue") == "priority":
             return True
         return schedule_allows(datetime.fromtimestamp(now, tz=timezone.utc), schedule)
 
@@ -1284,6 +1580,8 @@ class Engine:
                 self._handle_extract_result(payload.get("session_id"), result, now)
             elif kind == "start_download":
                 self._handle_download_result(payload.get("item_id"), result, now)
+            elif kind == "start_preview_download":
+                self._handle_preview_download_result(payload.get("session_id"), result, now)
 
     def _item_and_stage(
         self, item_id: Any, stage_index: Any
@@ -1706,6 +2004,61 @@ class Engine:
             self._fail_item(item, item["stage_index"], f"clip extraction failed: {error}", None)
             self._save_item(item)
 
+    def _fail_preview_candidates(self, session_id: str, error: str) -> None:
+        for item_row in self.db.fetchall(
+            "SELECT * FROM items WHERE session_id = ? AND status NOT IN ('completed', 'failed', 'cancelled')",
+            (session_id,),
+        ):
+            item = self._row_to_item(item_row)
+            self._fail_item(item, item["stage_index"], error, None)
+            self._save_item(item)
+
+    def _handle_preview_download_result(
+        self, session_id: Any, result: ActionResult, now: float
+    ) -> None:
+        if not isinstance(session_id, str):
+            return
+        row = self.db.fetchone("SELECT * FROM preview_sessions WHERE id = ?", (session_id,))
+        if row is None:
+            self._remove_tree(f"{WORK_ROOT}/work/sessions/{session_id}", allow_hidden=True)
+            return
+        if row["clip_status"] != "downloading":
+            return
+        if result.ok:
+            staging = self._safe_work_path(self.preview_download_staging_rel(session_id))
+            if staging is None or not staging.is_file():
+                error = "download finished without producing the file"
+                self.db.execute(
+                    "UPDATE preview_sessions SET clip_status = 'failed', clip_error = ? WHERE id = ?",
+                    (error, session_id),
+                )
+                self._remove_tree(f"{WORK_ROOT}/work/sessions/{session_id}", allow_hidden=True)
+                self._fail_preview_candidates(session_id, f"source download failed: {error}")
+                return
+            dest_rel = row["source_relpath"]
+            dest = library_path(self.config.library_dir, dest_rel)
+            if dest.exists() or dest.is_symlink():
+                dest_rel = self._unique_download_filename(
+                    PurePosixPath(dest_rel).name,
+                    exclude_session_id=session_id,
+                )
+                dest = library_path(self.config.library_dir, dest_rel)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staging, dest)
+            self.db.execute(
+                "UPDATE preview_sessions SET source_relpath = ?, clip_status = 'pending', "
+                "clip_error = NULL, download_progress = 100 WHERE id = ?",
+                (dest_rel, session_id),
+            )
+            return
+        error = result.error or "download failed"
+        self.db.execute(
+            "UPDATE preview_sessions SET clip_status = 'failed', clip_error = ? WHERE id = ?",
+            (error, session_id),
+        )
+        self._remove_tree(f"{WORK_ROOT}/work/sessions/{session_id}", allow_hidden=True)
+        self._fail_preview_candidates(session_id, f"source download failed: {error}")
+
     def _handle_download_result(self, item_id: Any, result: ActionResult, now: float) -> None:
         if not isinstance(item_id, str):
             return
@@ -1731,8 +2084,8 @@ class Engine:
             dest = library_path(self.config.library_dir, item["source_relpath"])
             if dest.exists() or dest.is_symlink():
                 # An external file appeared at the planned name while downloading.
-                new_rel = self._unique_download_relpath(
-                    PurePosixPath(item["source_relpath"]).stem or "download",
+                new_rel = self._unique_download_filename(
+                    PurePosixPath(item["source_relpath"]).name,
                     exclude_item_id=item["id"],
                 )
                 item["source_relpath"] = new_rel
@@ -1778,6 +2131,27 @@ class Engine:
             item["download_progress"] = new_percent
             item["updated_at"] = self.now()
             self._save_item(item)
+
+    def handle_preview_download_progress(self, session_id: str, percent: float) -> None:
+        if not isinstance(percent, (int, float)) or isinstance(percent, bool):
+            return
+        value = float(percent)
+        if not math.isfinite(value):
+            return
+        with self.db.transaction():
+            row = self.db.fetchone(
+                "SELECT clip_status, download_progress FROM preview_sessions WHERE id = ?",
+                (session_id,),
+            )
+            if row is None or row["clip_status"] != "downloading":
+                return
+            new_percent = max(row["download_progress"], max(0.0, min(100.0, value)))
+            if new_percent == row["download_progress"]:
+                return
+            self.db.execute(
+                "UPDATE preview_sessions SET download_progress = ? WHERE id = ?",
+                (new_percent, session_id),
+            )
 
     # ------------------------------------------------------------------ desired owner selection
 
@@ -1833,6 +2207,40 @@ class Engine:
         with self.db.transaction():
             settings, schedule = self._settings_and_schedule()
             now = self.now()
+
+            # Preview URL source downloads run before clip extraction.
+            for row in self.db.fetchall(
+                "SELECT * FROM preview_sessions WHERE clip_status = 'download_pending' "
+                "ORDER BY created_at"
+            ):
+                session_id = row["id"]
+                dest = self._safe_work_path(self.preview_download_staging_rel(session_id))
+                if dest is None or not isinstance(row["source_url"], str):
+                    error = "download work path escapes the library"
+                    self.db.execute(
+                        "UPDATE preview_sessions SET clip_status = 'failed', clip_error = ? "
+                        "WHERE id = ?",
+                        (error, session_id),
+                    )
+                    self._fail_preview_candidates(
+                        session_id, f"source download failed: {error}"
+                    )
+                    continue
+                self.db.execute(
+                    "UPDATE preview_sessions SET clip_status = 'downloading' WHERE id = ?",
+                    (session_id,),
+                )
+                actions.append(
+                    Action(
+                        "start_preview_download",
+                        ("start_preview_download", session_id),
+                        {
+                            "session_id": session_id,
+                            "url": row["source_url"],
+                            "dest": str(dest),
+                        },
+                    )
+                )
 
             # Preview clip extraction.
             for row in self.db.fetchall(

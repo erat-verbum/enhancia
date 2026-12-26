@@ -72,6 +72,10 @@ MIGRATIONS: list[list[str]] = [
         """,
         "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     ],
+    [
+        "ALTER TABLE preview_sessions ADD COLUMN source_url TEXT",
+        "ALTER TABLE preview_sessions ADD COLUMN download_progress REAL NOT NULL DEFAULT 0",
+    ],
 ]
 
 

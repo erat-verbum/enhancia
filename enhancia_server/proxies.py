@@ -15,7 +15,8 @@ from .config import Config
 from .media import MediaTools
 
 PROXY_ID_RE = re.compile(r"^[0-9a-f]{24}$")
-PROXY_VERSION = "v1"
+PROXY_VERSION = "v5"
+SOURCE_PROXY_VERSION = "s4"
 MAX_CACHE_FILES = 100
 MAX_CACHE_BYTES = 2 * 1024**3
 
@@ -115,8 +116,11 @@ class ProxyService:
         async with self._lock(proxy_id):
             if not video_path.exists() or not meta_path.exists():
                 async with self._media_slots:
-                    fps_rational, left_duration = await self.media.probe_video(left)
-                    _, right_duration = await self.media.probe_video(right)
+                    left_info = await self.media.probe_video_info(left)
+                    right_info = await self.media.probe_video_info(right)
+                    fps_rational = left_info.fps_rational
+                    left_duration = left_info.duration
+                    right_duration = right_info.duration
                     timeline_duration = duration
                     if left_duration > 0 and right_duration > 0:
                         timeline_duration = min(
@@ -125,6 +129,18 @@ class ProxyService:
                         if timeline_duration <= 0 or timestamp >= timeline_duration:
                             raise ValueError("timestamp is beyond the end of the comparison")
                     window = min(duration, max(0.05, timeline_duration - timestamp))
+                    cell_width = max(
+                        2,
+                        left_info.display_width,
+                        right_info.display_width,
+                    )
+                    cell_height = max(
+                        2,
+                        left_info.display_height,
+                        right_info.display_height,
+                    )
+                    cell_width = (cell_width + 1) // 2 * 2
+                    cell_height = (cell_height + 1) // 2 * 2
                     await self.media.generate_proxy(
                         left,
                         right,
@@ -134,6 +150,8 @@ class ProxyService:
                         duration=window,
                         audio=audio,
                         fps_rational=fps_rational,
+                        cell_width=cell_width,
+                        cell_height=cell_height,
                     )
                 num, den = (int(part) for part in fps_rational.split("/"))
                 meta = {
@@ -141,7 +159,81 @@ class ProxyService:
                     "fps_rational": fps_rational,
                     "source_duration": timeline_duration,
                     "window_duration": window,
-                    "width": 2560,
+                    "width": cell_width * 2,
+                    "height": cell_height,
+                }
+                tmp_meta = meta_path.with_name(meta_path.name + ".tmp")
+                tmp_meta.write_text(json.dumps(meta))
+                os.replace(tmp_meta, meta_path)
+                self._prune_cache(proxy_id)
+            meta = json.loads(meta_path.read_text())
+        return {
+            "id": proxy_id,
+            "url": f"/api/proxies/{proxy_id}",
+            **meta,
+        }
+
+    async def get_source_proxy(
+        self,
+        source: Path,
+        *,
+        timestamp: float,
+        duration: float,
+    ) -> dict[str, Any]:
+        if not all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+            for value in (timestamp, duration)
+        ):
+            raise ValueError("timestamp and duration must be finite numbers")
+        if timestamp < 0:
+            raise ValueError("timestamp must be zero or positive")
+        if duration <= 0:
+            raise ValueError("duration must be positive")
+        duration = min(duration, self.config.proxy_duration_limit)
+        source_stat = source.stat()
+        identity = "|".join(
+            [
+                SOURCE_PROXY_VERSION,
+                str(source.resolve()),
+                str(source_stat.st_size),
+                str(source_stat.st_mtime_ns),
+                str(source_stat.st_ino),
+                str(source_stat.st_ctime_ns),
+                f"{timestamp:.3f}",
+                f"{duration:.3f}",
+            ]
+        )
+        proxy_id = hashlib.sha256(identity.encode()).hexdigest()[:24]
+        video_path = self.cache_dir / f"{proxy_id}.mp4"
+        meta_path = self.cache_dir / f"{proxy_id}.json"
+        async with self._lock(proxy_id):
+            if not video_path.exists() or not meta_path.exists():
+                async with self._media_slots:
+                    fps_rational, source_duration = await self.media.probe_video(source)
+                    if source_duration > 0 and timestamp >= source_duration - 0.01:
+                        raise ValueError("timestamp is beyond the end of the source")
+                    if source_duration > 0 and source_duration - timestamp < 0.05:
+                        raise ValueError("timestamp is too close to the end of the source")
+                    window = (
+                        min(duration, max(0.05, source_duration - timestamp))
+                        if source_duration > 0
+                        else duration
+                    )
+                    await self.media.generate_source_proxy(
+                        source,
+                        video_path,
+                        start=timestamp,
+                        duration=window,
+                    )
+                num, den = (int(part) for part in fps_rational.split("/"))
+                meta = {
+                    "fps": num / den,
+                    "fps_rational": fps_rational,
+                    "source_duration": source_duration,
+                    "window_duration": window,
+                    "width": 1280,
                     "height": 720,
                 }
                 tmp_meta = meta_path.with_name(meta_path.name + ".tmp")

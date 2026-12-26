@@ -43,7 +43,6 @@
     return {
       worker: workerId as StageSpec['worker'],
       options,
-      window_restricted: schema?.default_window_restricted ?? false,
     };
   }
 
@@ -122,7 +121,10 @@
 
 <div class="stages-editor">
   {#if stages.length === 0}
-    <p class="muted">No stages yet. Add at least one stage.</p>
+    <div class="empty-state compact">
+      <strong>No stages yet</strong>
+      <p>Add at least one stage. Stages run from top to bottom.</p>
+    </div>
   {/if}
   {#each stages as stage, index (keys[index])}
     <div
@@ -147,9 +149,12 @@
           dragOverIndex = null;
         }}
       >
-        <span class="stage-number"><span class="drag-handle">⋮⋮</span> Stage {index + 1}</span>
+        <span class="stage-number">
+          <span class="drag-handle" title="Drag to reorder">⋮⋮</span>
+          Stage {index + 1}
+        </span>
         <div class="stage-head-controls">
-          <label class="inline-field">
+          <label class="inline-field worker-field">
             Worker
             <select
               disabled={disabled}
@@ -161,38 +166,31 @@
               {/each}
             </select>
           </label>
-          <label class="checkbox-field" title="Only start this stage inside an allowed time window">
-            <input
-              type="checkbox"
-              disabled={disabled}
-              checked={stage.window_restricted}
-              onchange={(event) =>
-                replaceStage(index, { ...stage, window_restricted: event.currentTarget.checked })}
-            />
-            Time-window restricted
-          </label>
           <div class="stage-buttons">
             <button
               type="button"
               class="icon-button"
               title="Move up"
+              aria-label={`Move stage ${index + 1} up`}
               disabled={disabled || index === 0}
-              onclick={() => moveStage(index, -1)}>↑</button
-            >
+              onclick={() => moveStage(index, -1)}
+            >↑</button>
             <button
               type="button"
               class="icon-button"
               title="Move down"
+              aria-label={`Move stage ${index + 1} down`}
               disabled={disabled || index === stages.length - 1}
-              onclick={() => moveStage(index, 1)}>↓</button
-            >
+              onclick={() => moveStage(index, 1)}
+            >↓</button>
             <button
               type="button"
               class="icon-button danger"
               title="Remove stage"
+              aria-label={`Remove stage ${index + 1}`}
               disabled={disabled}
-              onclick={() => removeStage(index)}>✕</button
-            >
+              onclick={() => removeStage(index)}
+            >✕</button>
           </div>
         </div>
       </div>
@@ -211,7 +209,8 @@
 
   {#if !disabled}
     <div class="add-stage-row">
-      <select bind:value={addWorker}>
+      <span class="add-stage-label">Add stage</span>
+      <select bind:value={addWorker} aria-label="Worker for new stage">
         {#each workers as worker}
           <option value={worker.id}>{worker.label}</option>
         {/each}
@@ -220,3 +219,105 @@
     </div>
   {/if}
 </div>
+
+<style>
+  .stages-editor {
+    gap: 0.65rem;
+  }
+
+  .stage-head {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.55rem 0.85rem;
+    cursor: grab;
+  }
+
+  .stage-head:active {
+    cursor: grabbing;
+  }
+
+  .stage-number {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+
+  .drag-handle {
+    font-size: 0.92rem;
+    color: var(--text-muted);
+    letter-spacing: -2px;
+  }
+
+  .stage-head-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    margin-left: auto;
+  }
+
+  .worker-field {
+    font-size: 0.78rem;
+  }
+
+  .worker-field select {
+    min-height: 32px;
+    width: auto;
+    min-width: 8.5rem;
+    padding: 0.25rem 0.5rem;
+    font-size: 0.82rem;
+  }
+
+  .stage-buttons {
+    display: flex;
+    align-items: center;
+    gap: 0.15rem;
+    margin-left: 0;
+  }
+
+  .options-grid {
+    padding-top: 0.6rem;
+    border-top: 1px solid var(--border-soft);
+  }
+
+  .add-stage-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.6rem;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-sm);
+    background: rgba(255, 255, 255, 0.01);
+  }
+
+  .add-stage-label {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-right: 0.15rem;
+  }
+
+  .add-stage-row select {
+    width: auto;
+    min-width: 10rem;
+    max-width: 220px;
+    min-height: 32px;
+    padding: 0.25rem 0.5rem;
+    font-size: 0.82rem;
+  }
+
+  .add-stage-row button {
+    min-height: 32px;
+    font-size: 0.8rem;
+  }
+</style>

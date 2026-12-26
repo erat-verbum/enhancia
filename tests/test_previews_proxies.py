@@ -257,7 +257,7 @@ async def test_proxy_offsets_align_short_preview_clip_with_later_source_timestam
     assert 0.45 <= proxy["source_duration"] <= 0.6
     assert 0.45 <= proxy["window_duration"] <= 0.6
     info = probe(env.state_dir / "proxy_cache" / f"{proxy['id']}.mp4")
-    assert info["width"] == 2560 and info["height"] == 720
+    assert info["width"] == 128 and info["height"] == 48
 
     # A different timestamp inside the overlap yields a smaller trailing window.
     later = await env.client.post(
@@ -295,7 +295,7 @@ async def test_proxy_generation_cache_range_and_audio_variants(env: Harness):
     assert response.status_code == 200, response.text
     proxy = response.json()
     assert proxy["fps"] == 10.0
-    assert proxy["width"] == 2560 and proxy["height"] == 720
+    assert proxy["width"] == 256 and proxy["height"] == 96
     assert proxy["window_duration"] == 0.4
     assert proxy["source_duration"] > 0.9
     proxy_url = proxy["url"]
@@ -308,7 +308,7 @@ async def test_proxy_generation_cache_range_and_audio_variants(env: Harness):
     # Probe the generated side-by-side file.
     proxy_file = env.state_dir / "proxy_cache" / f"{proxy['id']}.mp4"
     info = probe(proxy_file)
-    assert info["width"] == 2560 and info["height"] == 720
+    assert info["width"] == 256 and info["height"] == 96
     assert info["r_frame_rate"] == "10/1"
 
     # Full response and byte-range response.
@@ -388,7 +388,7 @@ def _make_color_segments(path, colors, *, width=64, height=48, fps=10, seconds=1
     subprocess.run(command, check=True)
 
 
-def _sample_proxy_pixel(proxy_path, crop_x):
+def _sample_proxy_pixel(proxy_path, crop_x, width=64, height=48):
     import subprocess
 
     raw = subprocess.check_output(
@@ -404,7 +404,7 @@ def _sample_proxy_pixel(proxy_path, crop_x):
             "-frames:v",
             "1",
             "-vf",
-            f"crop=1280:720:{crop_x}:0,scale=1:1",
+            f"crop={width}:{height}:{crop_x}:0,scale=1:1",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -433,7 +433,225 @@ async def test_proxy_frame_alignment_respects_per_file_offsets(env: Harness):
     assert response.status_code == 200, response.text
     proxy_file = env.state_dir / "proxy_cache" / f"{response.json()['id']}.mp4"
     left_pixel = _sample_proxy_pixel(proxy_file, 0)
-    right_pixel = _sample_proxy_pixel(proxy_file, 1280)
+    right_pixel = _sample_proxy_pixel(proxy_file, 64)
     # Left samples source at timestamp+offset = 1.0s (lime), right samples 0.25s (blue).
     assert left_pixel[1] > left_pixel[0] + 60 and left_pixel[1] > left_pixel[2] + 60
     assert right_pixel[2] > right_pixel[0] + 60 and right_pixel[2] > right_pixel[1] + 60
+
+
+async def test_source_proxy_returns_cached_playable_selected_window(env: Harness):
+    _make_color_segments(
+        env.library / "source.mkv", ["red", "lime"], width=320, height=180
+    )
+    request = {"path": "source.mkv", "timestamp": 1.1, "duration": 0.5}
+    response = await env.client.post("/api/source-proxy", json=request)
+    assert response.status_code == 200, response.text
+    proxy = response.json()
+    assert 1.9 <= proxy["source_duration"] <= 2.1
+    assert 0.45 <= proxy["window_duration"] <= 0.55
+    assert proxy["width"] == 1280 and proxy["height"] == 720
+    assert proxy["url"].startswith("/api/proxies/")
+    proxy_file = env.state_dir / "proxy_cache" / f"{proxy['id']}.mp4"
+    info = probe(proxy_file)
+    assert info["width"] == 1280 and info["height"] == 720
+    pixel = _sample_proxy_pixel(proxy_file, 0, width=1280, height=720)
+    assert pixel[1] > pixel[0] + 60 and pixel[1] > pixel[2] + 60
+    assert (await env.client.get(proxy["url"])).status_code == 200
+
+    again = await env.client.post("/api/source-proxy", json=request)
+    assert again.status_code == 200
+    assert again.json()["id"] == proxy["id"]
+
+    later = await env.client.post(
+        "/api/source-proxy", json={**request, "timestamp": 1.6, "duration": 0.5}
+    )
+    assert later.status_code == 200, later.text
+    assert later.json()["id"] != proxy["id"]
+    assert 0.3 <= later.json()["window_duration"] <= 0.45
+
+    beyond = await env.client.post(
+        "/api/source-proxy", json={**request, "timestamp": 2.0}
+    )
+    assert beyond.status_code == 400
+    bad_duration = await env.client.post(
+        "/api/source-proxy", json={**request, "duration": 0}
+    )
+    assert bad_duration.status_code == 400
+    missing = await env.client.post(
+        "/api/source-proxy", json={**request, "path": "missing.mkv"}
+    )
+    assert missing.status_code == 400
+    escape = await env.client.post(
+        "/api/source-proxy", json={**request, "path": "../outside.mkv"}
+    )
+    assert escape.status_code == 400
+
+
+def _make_solid_sar_video(path, color, width, height, sar, *, fps=10, duration=1.0):
+    import subprocess
+
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c={color}:s={width}x{height}:r={fps}:d={duration}",
+            "-vf",
+            f"setsar={sar}",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        check=True,
+    )
+
+
+def _nonblack_columns(path, *, width=64, height=18, timestamp=0.25):
+    import subprocess
+
+    raw = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            str(timestamp),
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={width}:{height},format=gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ]
+    )
+    cols = [
+        x
+        for x in range(width)
+        if max(raw[y * width + x] for y in range(height)) > 20
+    ]
+    return cols
+
+
+async def test_anamorphic_sources_fill_cells_in_compare_and_source_proxies(env: Harness):
+    # 160x120 with SAR 4:3 displays as 16:9; 320x180 with square pixels is also 16:9.
+    _make_solid_sar_video(env.library / "anamorphic.mkv", "lime", 160, 120, "4/3")
+    _make_solid_sar_video(env.library / "square.mkv", "red", 320, 180, "1/1")
+    response = await env.client.post(
+        "/api/proxies",
+        json={
+            "left": "anamorphic.mkv",
+            "right": "square.mkv",
+            "timestamp": 0,
+            "duration": 0.5,
+            "audio": "none",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["width"] == 640 and response.json()["height"] == 180
+    proxy_file = env.state_dir / "proxy_cache" / f"{response.json()['id']}.mp4"
+    cols = _nonblack_columns(proxy_file)
+    left = [x for x in cols if x < 32]
+    right = [x for x in cols if x >= 32]
+    assert left and left[0] <= 1 and left[-1] >= 30
+    assert right and right[0] <= 33 and right[-1] >= 62
+
+    source = await env.client.post(
+        "/api/source-proxy",
+        json={"path": "anamorphic.mkv", "timestamp": 0, "duration": 0.5},
+    )
+    assert source.status_code == 200, source.text
+    source_file = env.state_dir / "proxy_cache" / f"{source.json()['id']}.mp4"
+    source_cols = _nonblack_columns(source_file)
+    assert source_cols and source_cols[0] <= 1 and source_cols[-1] >= 62
+
+
+async def test_proxy_ignores_subtitle_tail_beyond_video_duration(env: Harness, tmp_path):
+    import subprocess
+
+    make_tiny_mkv(env.library / "full.mkv", duration=2.0, fps=10)
+    srt = tmp_path / "tail.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nHello\n", encoding="utf-8")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x48:rate=10:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-i",
+            str(srt),
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:s",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "srt",
+            str(env.library / "clip-with-subtitle-tail.mkv"),
+        ],
+        check=True,
+    )
+    response = await env.client.post(
+        "/api/proxies",
+        json={
+            "left": "full.mkv",
+            "right": "clip-with-subtitle-tail.mkv",
+            "timestamp": 0,
+            "duration": 2.0,
+            "audio": "left",
+        },
+    )
+    assert response.status_code == 200, response.text
+    proxy = response.json()
+    assert 0.9 <= proxy["source_duration"] <= 1.1
+    assert 0.9 <= proxy["window_duration"] <= 1.1
+    proxy_file = env.state_dir / "proxy_cache" / f"{proxy['id']}.mp4"
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+            str(proxy_file),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert 0.8 <= float(result.stdout.strip()) <= 1.15
+
+    source = await env.client.post(
+        "/api/source-proxy",
+        json={"path": "clip-with-subtitle-tail.mkv", "timestamp": 0, "duration": 2.0},
+    )
+    assert source.status_code == 200, source.text
+    assert 0.9 <= source.json()["source_duration"] <= 1.1

@@ -32,7 +32,6 @@ def serialize_item(item: dict[str, Any], *, now: float) -> dict[str, Any]:
             {
                 "index": index,
                 "worker": spec.get("worker"),
-                "window_restricted": bool(spec.get("window_restricted", False)),
                 "status": status,
                 "percent": round(percent, 1),
                 "eta_seconds": state.get("eta_seconds"),

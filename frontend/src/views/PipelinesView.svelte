@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { get } from 'svelte/store';
   import { api } from '../lib/api';
   import StagesEditor from '../lib/components/StagesEditor.svelte';
+  import { navigate, route } from '../lib/router';
   import type { AppState, StageSpec } from '../lib/types';
 
   export let state: AppState;
@@ -14,34 +16,112 @@
   let saving = false;
   let deletedIds = new Set<string>();
   let revision = 0;
+  let loadedKey = '';
+  let pendingCreatedId: string | null = null;
+  let baseline = JSON.stringify({ name: '', stages: [] });
 
   $: workers = state.workers;
   $: workerSchemas = workers.map((worker) => worker.schema);
   $: livePipelines = state.pipelines.filter((pipeline) => !deletedIds.has(pipeline.id));
-  $: if (!creating && selectedId === null && livePipelines.length > 0) {
-    loadPipeline(livePipelines[0].id, state);
+  $: liveIds = livePipelines.map((pipeline) => pipeline.id).join('|');
+  $: routeView = $route.view;
+  $: routeSetupTab = $route.setupTab;
+  $: routeId =
+    routeView === 'setup' && routeSetupTab === 'pipelines' ? $route.pipelineId : null;
+  $: routeNew =
+    routeView === 'setup' && routeSetupTab === 'pipelines' && $route.pipelineNew;
+  $: currentSnapshot = JSON.stringify({ name, stages });
+  $: dirty = currentSnapshot !== baseline;
+  $: syncRouteSelection(routeView, routeSetupTab, routeId, routeNew, liveIds);
+
+  function syncRouteSelection(
+    view: string,
+    setupTab: string,
+    requestedId: string | null,
+    requestedNew: boolean,
+    joinedIds: string,
+  ) {
+    if (view !== 'setup' || setupTab !== 'pipelines') return;
+    if (requestedNew) {
+      if (loadedKey !== 'new') {
+        loadedKey = 'new';
+        revision += 1;
+        creating = true;
+        selectedId = null;
+        name = '';
+        stages = [];
+        baseline = JSON.stringify({ name, stages });
+        error = '';
+        message = '';
+      }
+      return;
+    }
+    const ids = joinedIds ? joinedIds.split('|') : [];
+    if (pendingCreatedId && requestedId === pendingCreatedId && !ids.includes(requestedId)) {
+      return;
+    }
+    if (pendingCreatedId && ids.includes(pendingCreatedId)) {
+      pendingCreatedId = null;
+    }
+    const targetId = requestedId && ids.includes(requestedId) ? requestedId : ids[0] ?? null;
+    if (!targetId) {
+      if (loadedKey !== '') {
+        loadedKey = '';
+        revision += 1;
+        creating = false;
+        selectedId = null;
+        name = '';
+        stages = [];
+        baseline = JSON.stringify({ name, stages });
+      }
+      return;
+    }
+    if (loadedKey === targetId) return;
+    loadedKey = targetId;
+    loadPipelineState(targetId);
+    if (
+      $route.view === 'setup' &&
+      $route.setupTab === 'pipelines' &&
+      ($route.pipelineId !== targetId || $route.pipelineNew)
+    ) {
+      queueMicrotask(() => {
+        const current = get(route);
+        if (current.view !== 'setup' || current.setupTab !== 'pipelines') return;
+        if (current.pipelineId !== targetId || current.pipelineNew) {
+          navigate(
+            {
+              view: 'setup',
+              setupTab: 'pipelines',
+              pipelineId: targetId,
+              pipelineNew: false,
+            },
+            { replace: true },
+          );
+        }
+      });
+    }
   }
 
-  function loadPipeline(id: string, from: AppState = state) {
-    const pipeline = from.pipelines.find((p) => p.id === id);
+  function loadPipelineState(id: string) {
+    const pipeline = state.pipelines.find((entry) => entry.id === id);
     if (!pipeline) return;
     revision += 1;
     selectedId = id;
     creating = false;
     name = pipeline.name;
     stages = JSON.parse(JSON.stringify(pipeline.stages)) as StageSpec[];
+    baseline = JSON.stringify({ name, stages });
     error = '';
     message = '';
   }
 
+  function selectPipeline(id: string) {
+    if (!creating && selectedId === id) return;
+    navigate({ view: 'setup', setupTab: 'pipelines', pipelineId: id, pipelineNew: false });
+  }
+
   function startNew() {
-    revision += 1;
-    creating = true;
-    selectedId = null;
-    name = '';
-    stages = [];
-    error = '';
-    message = '';
+    navigate({ view: 'setup', setupTab: 'pipelines', pipelineId: null, pipelineNew: true });
   }
 
   async function save() {
@@ -56,19 +136,41 @@
     try {
       if (wasCreating) {
         const pipeline = await api.createPipeline(saveName, saveStages);
-        if (revision === requestRevision && creating === wasCreating) {
+        if (
+          revision === requestRevision &&
+          creating === wasCreating &&
+          loadedKey === 'new'
+        ) {
           revision += 1;
           creating = false;
           selectedId = pipeline.id;
+          loadedKey = pipeline.id;
+          pendingCreatedId = pipeline.id;
           name = pipeline.name;
           stages = JSON.parse(JSON.stringify(pipeline.stages)) as StageSpec[];
+          baseline = JSON.stringify({ name, stages });
           message = 'Pipeline created.';
+          navigate(
+            {
+              view: 'setup',
+              setupTab: 'pipelines',
+              pipelineId: pipeline.id,
+              pipelineNew: false,
+            },
+            { replace: true },
+          );
         }
       } else if (targetId) {
         const pipeline = await api.updatePipeline(targetId, { name: saveName, stages: saveStages });
-        if (revision === requestRevision && !creating && selectedId === targetId) {
+        if (
+          revision === requestRevision &&
+          !creating &&
+          selectedId === targetId &&
+          loadedKey === targetId
+        ) {
           name = pipeline.name;
           stages = JSON.parse(JSON.stringify(pipeline.stages)) as StageSpec[];
+          baseline = JSON.stringify({ name, stages });
           message = 'Pipeline saved.';
         }
       }
@@ -83,15 +185,33 @@
     if (!selectedId) return;
     if (!confirm(`Delete pipeline "${name}"? Queued and history snapshots are not affected.`)) return;
     error = '';
+    message = '';
     try {
       const removedId = selectedId;
       await api.deletePipeline(removedId);
-      deletedIds = new Set([...deletedIds, removedId]);
+      const nextDeleted = new Set([...deletedIds, removedId]);
+      deletedIds = nextDeleted;
       revision += 1;
-      selectedId = null;
+      const remaining = state.pipelines.filter((pipeline) => !nextDeleted.has(pipeline.id));
+      const next = remaining[0] ?? null;
       creating = false;
-      name = '';
-      stages = [];
+      if (next) {
+        loadedKey = next.id;
+        selectedId = next.id;
+        name = next.name;
+        stages = JSON.parse(JSON.stringify(next.stages)) as StageSpec[];
+        baseline = JSON.stringify({ name, stages });
+      } else {
+        loadedKey = '';
+        selectedId = null;
+        name = '';
+        stages = [];
+        baseline = JSON.stringify({ name, stages });
+      }
+      navigate(
+        { view: 'setup', setupTab: 'pipelines', pipelineId: next?.id ?? null, pipelineNew: false },
+        { replace: true },
+      );
       message = 'Pipeline deleted.';
     } catch (exc) {
       error = exc instanceof Error ? exc.message : String(exc);
@@ -99,80 +219,235 @@
   }
 </script>
 
-<div class="split-layout">
-  <aside class="panel list-panel">
-    <div class="panel-head">
-      <h2>Pipelines</h2>
-      <button type="button" onclick={startNew}>+ New</button>
-    </div>
-    {#if livePipelines.length === 0}
-      <p class="muted">No pipelines yet. Create one to start adding jobs.</p>
-    {/if}
-    <div class="side-list">
-      {#each livePipelines as pipeline (pipeline.id)}
-        <button
-          type="button"
-          class="side-item"
-          class:active={!creating && selectedId === pipeline.id}
-          onclick={() => loadPipeline(pipeline.id)}
-        >
-          <strong>{pipeline.name}</strong>
-          <span class="muted small">{pipeline.slug} · {pipeline.stages.length} stage{pipeline.stages.length === 1 ? '' : 's'}</span>
-        </button>
-      {/each}
-    </div>
-  </aside>
-
-  <section class="panel editor-panel">
-    {#if creating || selectedId}
-      <div class="panel-head">
-        <h2>{creating ? 'New pipeline' : 'Edit pipeline'}</h2>
-        {#if !creating}
-          <button type="button" class="danger" onclick={removeSelected}>Delete</button>
-        {/if}
+<div class="setup-tab-content pipelines-page">
+  <div class="split-layout pipeline-layout">
+    <aside class="panel list-panel">
+      <div class="list-panel-head">
+        <h3>Definitions</h3>
+        <div class="list-panel-actions">
+          <span class="count">{livePipelines.length}</span>
+          <button type="button" class="primary small" onclick={startNew}>+ New pipeline</button>
+        </div>
       </div>
-      <div class="form-row">
-        <label class="field">
-          <span class="option-label">Name</span>
-          <input
-            type="text"
-            bind:value={name}
-            placeholder="e.g. DVD Restoration"
-            oninput={() => (revision += 1)}
-          />
-        </label>
-        {#if !creating}
-          {@const current = livePipelines.find((p) => p.id === selectedId)}
-          {#if current}
-            <div class="field">
+      {#if livePipelines.length === 0}
+        <div class="empty-state compact">
+          <strong>No pipelines yet.</strong>
+          <p>Create one to start adding jobs.</p>
+        </div>
+      {/if}
+      <div class="side-list">
+        {#each livePipelines as pipeline (pipeline.id)}
+          <button
+            type="button"
+            class="side-item pipeline-item"
+            class:active={!creating && selectedId === pipeline.id}
+            onclick={() => selectPipeline(pipeline.id)}
+          >
+            <strong>{pipeline.name}</strong>
+            <span class="pipeline-meta">
+              <span class="stage-pill">{pipeline.stages.length} stage{pipeline.stages.length === 1 ? '' : 's'}</span>
+            </span>
+          </button>
+        {/each}
+      </div>
+    </aside>
+
+    <section class="panel editor-panel">
+      {#if creating || selectedId}
+        {@const current = livePipelines.find((p) => p.id === selectedId)}
+        <div class="panel-head editor-head">
+          <h3>{creating ? 'New pipeline' : 'Edit pipeline'}</h3>
+        </div>
+
+        <div class="form-row identity-row">
+          <label class="field">
+            <span class="option-label">Name</span>
+            <input
+              type="text"
+              bind:value={name}
+              placeholder="e.g. DVD Restoration"
+              oninput={() => (revision += 1)}
+            />
+          </label>
+          {#if !creating && current}
+            <div class="field slug-field">
               <span class="option-label">Slug (fixed)</span>
               <code class="readonly-value">{current.slug}</code>
             </div>
           {/if}
-        {/if}
-      </div>
-      <p class="muted small">
-        Stages run in order. New items snapshot this definition when added; editing here affects
-        only items added afterwards.
-      </p>
-      <StagesEditor
-        {stages}
-        workers={workerSchemas}
-        disabled={saving}
-        onUpdate={(next) => {
-          revision += 1;
-          stages = next;
-        }}
-      />
-      {#if error}<p class="error">{error}</p>{/if}
-      {#if message}<p class="success">{message}</p>{/if}
-      <div class="actions-row">
-        <button type="button" class="primary" disabled={saving} onclick={save}>
-          {saving ? 'Saving…' : creating ? 'Create pipeline' : 'Save changes'}
-        </button>
-      </div>
-    {:else}
-      <p class="muted">Select a pipeline on the left or create a new one.</p>
-    {/if}
-  </section>
+        </div>
+        <p class="muted small editor-note">
+          Stages run in order. Removing or reordering stages only affects items added afterwards.
+        </p>
+
+        <StagesEditor
+          {stages}
+          workers={workerSchemas}
+          disabled={saving}
+          onUpdate={(next) => {
+            revision += 1;
+            stages = next;
+          }}
+        />
+
+        <div class="editor-save-bar" class:dirty>
+          <div class="editor-feedback">
+            {#if error}
+              <p class="error">{error}</p>
+            {:else if dirty}
+              <span class="save-state dirty"><span class="dirty-dot"></span>Unsaved changes</span>
+            {:else if message}
+              <p class="success">{message}</p>
+            {:else}
+              <span class="save-state">No unsaved changes</span>
+            {/if}
+          </div>
+          <div class="actions-row editor-actions">
+            {#if !creating}
+              <button
+                type="button"
+                class="danger small editor-delete"
+                disabled={saving}
+                onclick={removeSelected}
+              >
+                Delete pipeline
+              </button>
+            {/if}
+            <button type="button" class="primary" disabled={saving} onclick={save}>
+              {saving ? 'Saving…' : creating ? 'Create pipeline' : 'Save changes'}
+            </button>
+          </div>
+        </div>
+      {:else}
+        <div class="empty-state">
+          <strong>No pipeline selected</strong>
+          <p>Select a pipeline on the left or create a new one.</p>
+        </div>
+      {/if}
+    </section>
+  </div>
 </div>
+
+<style>
+  .pipelines-page {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .pipeline-layout {
+    max-width: none;
+  }
+
+  .list-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .list-panel-head h3 {
+    margin: 0;
+    font-size: 0.96rem;
+  }
+
+  .list-panel-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .pipeline-item {
+    gap: 0.3rem;
+  }
+
+  .pipeline-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .stage-pill {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+  }
+
+  .editor-head {
+    align-items: flex-start;
+  }
+
+  .dirty-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #5a6677;
+    display: inline-block;
+  }
+
+  .dirty .dirty-dot {
+    background: var(--accent);
+    box-shadow: 0 0 7px rgba(105, 167, 255, 0.55);
+  }
+
+  .identity-row {
+    align-items: flex-start;
+  }
+
+  .slug-field {
+    flex: 0 1 260px;
+  }
+
+  .editor-note {
+    margin: -0.2rem 0 0;
+  }
+
+  .editor-save-bar {
+    position: sticky;
+    bottom: 0.75rem;
+    z-index: 10;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem 1rem;
+    margin-top: 0.35rem;
+    padding: 0.65rem 0.75rem;
+    background: rgba(20, 26, 34, 0.95);
+    backdrop-filter: blur(8px);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  }
+
+  .editor-save-bar.dirty {
+    border-color: rgba(105, 167, 255, 0.32);
+  }
+
+  .editor-feedback :global(.error),
+  .editor-feedback :global(.success) {
+    margin: 0;
+  }
+
+  .save-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.42rem;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+  }
+
+  .save-state.dirty {
+    color: #dbeaff;
+  }
+
+  .editor-actions {
+    margin: 0;
+    align-items: center;
+  }
+
+  .editor-delete {
+    border-color: rgba(226, 100, 100, 0.3);
+    color: #e99a9a;
+  }
+</style>

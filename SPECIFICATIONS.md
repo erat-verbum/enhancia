@@ -20,7 +20,8 @@ Implementation stack for `REQUIREMENTS.md`, chosen for simplicity, clarity and r
 
 ## Backend rules
 
-- All state mutations go through the scheduler; HTTP handlers only translate requests into commands.
+- All state mutations go through the scheduler; HTTP handlers only translate requests into commands
+  (including library file rename/delete, which also updates stored references transactionally).
 - Persist state transitions transactionally in SQLite. No ORM, message broker, Redis or separate queue service.
 - Run no more than one server process (`Uvicorn` workers = 1); the scheduler is the single source of order.
 - Use `asyncio` subprocesses for yt-dlp and ffmpeg so downloads and proxies do not block the event loop.
@@ -30,24 +31,29 @@ Implementation stack for `REQUIREMENTS.md`, chosen for simplicity, clarity and r
 ## Frontend rules
 
 - Svelte as a plain Vite SPA, without SvelteKit, SSR or a routing framework beyond simple view switching.
+- Three primary surfaces (`Work`, `Media`, `Setup`) with hash-routed tabs, plus URL-backed overlays for the
+  unified work composer, inspector drawer and shared comparison viewer.
 - No UI component library or external state library; use Svelte reactivity and small typed API/DTO modules.
 - Use native HTML drag-and-drop for queue lanes and the pipeline stage editor.
 - Render the comparison viewer from a single side-by-side proxy stream into a canvas. Because both sides
   share one clock, play/pause, seeking, frame stepping, divider clipping and zoom/pan stay aligned.
 - For a requested timestamp, ffmpeg creates a short cached browser-playable H.264/AAC MP4 proxy
-  (original left, comparison right). Do not rely on browsers decoding library MKVs or AV1 10-bit
-  directly, and do not transcode entire files up front. Show a preparing state while a proxy window
-  is generated.
+  (original left, comparison right). The preview source range selector uses the same approach for a
+  single source window on a full-duration timeline. Do not rely on browsers decoding library MKVs
+  or AV1 10-bit directly, and do not transcode entire files up front. Show a preparing state while
+  a proxy window is generated.
 
 ## Testing rules
 
 - Default tests run without a GPU and without real workers; inject a clock and use fake worker HTTP
   servers and stub media tools.
-- Cover the scheduler state machine, preemption and resume order, time windows (including midnight
-  and exceptions), restart reconciliation, download lifecycle and output naming.
-- Test proxy generation and frame alignment against generated tiny MKVs.
-- Keep browser end-to-end tests to the critical flows: queue drag-and-drop, pipeline editing and
-  slider comparison.
+- Cover the scheduler state machine, preemption and resume order, queue-based time windows
+  (normal all stages, priority/preview bypass, including midnight and exceptions), restart
+  reconciliation, download lifecycle, preview upload/URL sources, source preview proxies and
+  output naming.
+- Test proxy generation, source preview windows and frame alignment against generated tiny MKVs.
+- Keep browser end-to-end tests to the critical flows: queue drag-and-drop, pipeline editing,
+  local file upload and slider comparison.
 
 ## Avoided choices
 

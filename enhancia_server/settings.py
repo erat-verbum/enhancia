@@ -15,7 +15,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "weekly_windows": [],
     "skip_dates": [],
     "extra_windows": [],
-    "priority_bypass_windows": False,
     "inter_stage_delay_seconds": 60.0,
     "workers": default_worker_urls(),
 }
@@ -41,9 +40,8 @@ def normalize_settings(raw: Any) -> dict[str, Any]:
     result = {**base, **copy.deepcopy(raw)}
 
     result["timezone"] = _require_str(result["timezone"], "timezone")
-    for flag in ("schedule_enabled", "priority_bypass_windows"):
-        if not isinstance(result[flag], bool):
-            raise ValueError(f"{flag} must be a boolean")
+    if not isinstance(result["schedule_enabled"], bool):
+        raise ValueError("schedule_enabled must be a boolean")
 
     delay = result["inter_stage_delay_seconds"]
     if isinstance(delay, bool) or not isinstance(delay, (int, float)):

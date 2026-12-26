@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -45,7 +46,7 @@ async def test_pipeline_crud_validation_snapshot_and_live_edit_isolation(env):
     assert response.status_code == 201
     pipeline = response.json()
     assert pipeline["slug"] == "dvd-upscale"
-    assert pipeline["stages"][0]["window_restricted"] is True
+    assert "window_restricted" not in pipeline["stages"][0]
     assert pipeline["stages"][0]["options"]["mode"] == "4x-3x"
 
     # Unique slug on duplicate name.
@@ -65,11 +66,18 @@ async def test_pipeline_crud_validation_snapshot_and_live_edit_isolation(env):
     # Renaming does not change the slug; stages can be edited.
     updated = await env.client.put(
         f"/api/pipelines/{pipeline['id']}",
-        json={"name": "Renamed", "stages": [{"worker": "subtitleconverter", "options": {}}]},
+        json={
+            "name": "Renamed",
+            "stages": [
+                {"worker": "subtitleconverter", "options": {}, "window_restricted": True}
+            ],
+        },
     )
     assert updated.status_code == 200
     assert updated.json()["slug"] == "dvd-upscale"
-    assert updated.json()["stages"][0]["window_restricted"] is False
+    assert "window_restricted" not in updated.json()["stages"][0]
+    state = await env.get_state()
+    assert "default_window_restricted" not in state["workers"][0]["schema"]
 
     # Snapshot isolation: item added before the edit keeps old snapshot, later item gets new one.
     env.make_file("movie.mkv")
@@ -95,6 +103,44 @@ async def test_pipeline_crud_validation_snapshot_and_live_edit_isolation(env):
     # Deleting a template leaves snapshots intact.
     await env.client.delete(f"/api/pipelines/{pipe['id']}")
     assert (await env.client.delete(f"/api/pipelines/{pipe['id']}")).status_code == 404
+
+
+async def test_legacy_window_flags_and_priority_bypass_setting_are_stripped(env):
+    pipeline = await env.create_pipeline("Legacy")
+    env.make_file("legacy.mkv")
+    item = await env.add_local("legacy.mkv", pipeline["id"])
+    db = env.app.state.db
+    stages = json.loads(db.fetchone("SELECT stages FROM pipelines WHERE id = ?", (pipeline["id"],))["stages"])
+    stages[0]["window_restricted"] = True
+    db.execute(
+        "UPDATE pipelines SET stages = ? WHERE id = ?",
+        (json.dumps(stages), pipeline["id"]),
+    )
+    snapshot = json.loads(
+        db.fetchone("SELECT pipeline_snapshot FROM items WHERE id = ?", (item["id"],))[
+            "pipeline_snapshot"
+        ]
+    )
+    snapshot["stages"][0]["window_restricted"] = False
+    db.execute(
+        "UPDATE items SET pipeline_snapshot = ? WHERE id = ?",
+        (json.dumps(snapshot), item["id"]),
+    )
+    stored_settings = json.loads(
+        db.fetchone("SELECT value FROM settings WHERE key = 'app'")["value"]
+    )
+    stored_settings["priority_bypass_windows"] = True
+    db.execute(
+        "UPDATE settings SET value = ? WHERE key = 'app'", (json.dumps(stored_settings),)
+    )
+
+    state = await env.get_state()
+    assert "priority_bypass_windows" not in state["settings"]
+    stored_pipeline = next(p for p in state["pipelines"] if p["id"] == pipeline["id"])
+    assert "window_restricted" not in stored_pipeline["stages"][0]
+    stored_item = next(i for i in state["items"] if i["id"] == item["id"])
+    assert "window_restricted" not in stored_item["pipeline_snapshot"]["stages"][0]
+    assert "window_restricted" not in stored_item["stages"][0]
 
 
 async def test_output_naming_and_editing_before_start(env):
@@ -127,7 +173,7 @@ async def test_output_naming_and_editing_before_start(env):
         f"/api/items/{item2['id']}",
         json={
             "pipeline_id": other["id"],
-            "stages": [{"worker": "flashvsrplus", "options": {"mode": "2x"}, "window_restricted": False}],
+            "stages": [{"worker": "flashvsrplus", "options": {"mode": "2x"}}],
             "output_name": "renamed.mkv",
         },
     )
@@ -136,7 +182,7 @@ async def test_output_naming_and_editing_before_start(env):
     assert state_item["pipeline_slug"] == "other"
     assert state_item["output_relpath"] == "other/outputs/renamed.mkv"
     assert state_item["pipeline_snapshot"]["stages"][0]["options"]["mode"] == "2x"
-    assert state_item["pipeline_snapshot"]["stages"][0]["window_restricted"] is False
+    assert "window_restricted" not in state_item["pipeline_snapshot"]["stages"][0]
 
     # Once the first stage has started, editing is rejected.
     locked = await env.client.patch(f"/api/items/{item['id']}", json={"output_name": "nope.mkv"})

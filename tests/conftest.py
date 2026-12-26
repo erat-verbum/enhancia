@@ -142,7 +142,7 @@ async def env(tmp_path: Path):
     fake_ytdlp = tmp_path / "fake_ytdlp.py"
     fake_ytdlp.write_text(
         "#!/usr/bin/env python3\n"
-        "import sys, time\n"
+        "import os, sys, time\n"
         "args = sys.argv[1:]\n"
         "out = args[args.index('-o') + 1]\n"
         "url = args[-1]\n"
@@ -154,6 +154,16 @@ async def env(tmp_path: Path):
         "if 'hold' in url:\n"
         "    print('ENHANCIA_PROGRESS= 10.0%', flush=True)\n"
         "    time.sleep(0.35)\n"
+        "if 'real' in url:\n"
+        f"    seed = {str(library / 'seed.mkv')!r}\n"
+        "    if not os.path.exists(seed):\n"
+        "        print('ERROR: missing seed', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
+        "    print('ENHANCIA_PROGRESS= 50.0%', flush=True)\n"
+        "    with open(seed, 'rb') as src, open(part, 'wb') as dst:\n"
+        "        dst.write(src.read())\n"
+        "    os.replace(part, out)\n"
+        "    sys.exit(0)\n"
         "if 'slow' in url:\n"
         "    for i in range(1, 101):\n"
         "        print(f'ENHANCIA_PROGRESS={i:5.1f}%', flush=True)\n"
@@ -161,7 +171,6 @@ async def env(tmp_path: Path):
         "else:\n"
         "    print('ENHANCIA_PROGRESS= 50.0%', flush=True)\n"
         "open(part, 'wb').write(b'fake-download')\n"
-        "import os\n"
         "os.replace(part, out)\n"
     )
     fake_ytdlp.chmod(0o755)

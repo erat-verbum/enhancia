@@ -76,44 +76,34 @@ async def test_malformed_schedule_entries_return_400_and_do_not_change_settings(
     assert (await env.get_state())["settings"]["weekly_windows"] == original
 
 
-async def test_restricted_head_allows_unrestricted_item_and_does_not_preempt_running_work(
-    env: Harness,
-):
+async def test_closed_window_blocks_all_normal_stages_but_priority_bypasses(env: Harness):
     await env.update_settings(
         schedule_enabled=True,
         timezone="UTC",
         weekly_windows=[{"days": [2], "start": "13:00", "end": "14:00"}],  # Tuesday; now Monday
     )
-    restricted = await env.create_pipeline("Restricted", [{"worker": "realviformer", "options": {}}])
-    unrestricted = await env.create_pipeline(
-        "Unrestricted", [{"worker": "subtitleconverter", "options": {}}]
-    )
-    for name in ("restricted.mkv", "subs.mkv", "subs2.mkv", "urgent.mkv"):
+    real = await env.create_pipeline("Real", [{"worker": "realviformer", "options": {}}])
+    subs = await env.create_pipeline("Subs", [{"worker": "subtitleconverter", "options": {}}])
+    for name in ("restricted.mkv", "subs.mkv", "prio-subs.mkv", "prio-real.mkv"):
         env.make_file(name)
 
-    waiting = await env.add_local("restricted.mkv", restricted["id"], queue="normal")
-    await env.wait_item(waiting["id"], lambda i: i["status"] == "waiting_schedule")
-    subs = await env.add_local("subs.mkv", unrestricted["id"], queue="normal")
-    subs_job = await active_job_for_item(env, "subtitleconverter", subs)
-    assert (await env.item(waiting["id"]))["status"] == "waiting_schedule"
-    env.workers["subtitleconverter"].complete_job(subs_job)
-    await env.wait_status(subs["id"], "completed")
-
-    # A restricted priority item must not preempt a running unrestricted normal item.
-    running = await env.add_local("subs2.mkv", unrestricted["id"], queue="normal")
-    running_job = await active_job_for_item(env, "subtitleconverter", running)
-    priority = await env.add_local("urgent.mkv", restricted["id"], queue="priority")
-    await env.wait_item(priority["id"], lambda i: i["status"] == "waiting_schedule")
-    await asyncio.sleep(0.1)
-    still_running = await env.item(running["id"])
-    assert still_running["status"] == "running"
-    assert still_running["stages"][0]["status"] == "running"
-    assert env.workers["subtitleconverter"].job_by_id(running_job)["state"] == "running"
+    waiting_real = await env.add_local("restricted.mkv", real["id"], queue="normal")
+    waiting_subs = await env.add_local("subs.mkv", subs["id"], queue="normal")
+    await env.wait_item(waiting_real["id"], lambda i: i["status"] == "waiting_schedule")
+    await env.wait_item(waiting_subs["id"], lambda i: i["status"] == "waiting_schedule")
     assert env.workers["realviformer"].active_job_id() is None
-    env.workers["subtitleconverter"].complete_job(running_job)
-    await env.wait_status(running["id"], "completed")
-    assert (await env.item(waiting["id"]))["status"] == "waiting_schedule"
-    assert (await env.item(priority["id"]))["status"] == "waiting_schedule"
+    assert env.workers["subtitleconverter"].active_job_id() is None
+
+    priority_subs = await env.add_local("prio-subs.mkv", subs["id"], queue="priority")
+    subs_job = await active_job_for_item(env, "subtitleconverter", priority_subs)
+    env.workers["subtitleconverter"].complete_job(subs_job)
+    await env.wait_status(priority_subs["id"], "completed")
+    priority_real = await env.add_local("prio-real.mkv", real["id"], queue="priority")
+    real_job = await active_job_for_item(env, "realviformer", priority_real)
+    env.workers["realviformer"].complete_job(real_job)
+    await env.wait_status(priority_real["id"], "completed")
+    assert (await env.item(waiting_real["id"]))["status"] == "waiting_schedule"
+    assert (await env.item(waiting_subs["id"]))["status"] == "waiting_schedule"
 
 
 async def test_worker_url_change_does_not_break_active_job(env: Harness):

@@ -26,10 +26,12 @@ how the repository is organised and how to change it safely.
   stages; priority preempts normal, previews preempt both, and preempted items resume before later
   items in their lane. Preserve item states, stage states, wait reasons, editing lock
   (before first stage starts), cooldown and pause/resume/cancel/delete semantics from
-  `REQUIREMENTS.md`. Stage `block_slot` marks the single stage holding the active worker slot:
-  cancelling a running stage keeps the slot blocked until the worker confirms a terminal state;
-  cancelling a suspended stage does not block the active item. Only a window-eligible item may be
-  the desired owner (unrestricted stages run while other items wait for a window).
+  `REQUIREMENTS.md`. Time windows apply to every stage of normal-queue items only; priority and
+  preview items always bypass windows, and there is no per-stage window flag or priority-bypass
+  setting. Stage `block_slot` marks the single stage holding the active worker slot: cancelling a
+  running stage keeps the slot blocked until the worker confirms a terminal state; cancelling a
+  suspended stage does not block the active item. Only an item allowed by its queue schedule may
+  be the desired owner.
 - **Worker contract.** Workers expose the shared enhancia API plus the preemption extension this
   server assumes: `POST /jobs/{id}/suspend` -> state `suspended` releasing slot/GPU while keeping
   checkpoints, and `POST /jobs/{id}/resume` continuing the same job. Output paths may use
@@ -47,21 +49,67 @@ how the repository is organised and how to change it safely.
   documented worker contracts (FlashVSR+ `input_pixels` is `native` only; grain presets are the
   documented list including `None`; empty subtitle `langs`/`tracks` mean all eligible and are
   omitted from the submitted options).
+- **Library management.** The library browser renames/deletes any visible non-hidden MKV through
+  `PATCH /api/library/file` and `DELETE /api/library/file`. Operations go through
+  `engine.rename_library_file`/`engine.delete_library_file`, reject symlinks and hidden paths,
+  never overwrite an existing/reserved path, and are blocked while the file is used by an active
+  item or active preview source prep. Rename updates stored item source/output paths and
+  preview-session source paths; delete is explicit and leaves history records intact (rerun
+  naturally fails once the source is gone).
+- **Browser uploads.** `POST /api/items/upload` streams a raw MKV body to hidden staging under
+  `.enhancia/work/uploads/`, then `engine.add_uploaded_item` publishes it collision-safely into
+  `uploads/<filename>.mkv` and inserts a normal queued local-source item. Uploads, URL items and
+  preview upload/URL sources accept an optional validated `source_name` that chooses the stored
+  library filename (collision suffix preserved before `.mkv`; default keeps original file/URL
+  slug).
+  `POST /api/library/uploads` stores a staged upload into `uploads/` and returns its relpath for
+  preview sessions. Reject non-MKV names, path-like names, empty bodies, missing pipelines and
+  bad output names without leaving files; clean staging on abort/failure/restart.
 - **Shared library layout.** Server sees `/library`; workers see the same directory as `/input`
   (ro) and `/output` (rw). Server translates library-relative paths to `/input/...` and
-  `/output/...`. User-visible files: `downloads/`, `<pipeline-slug>/outputs/`,
+  `/output/...`. User-visible files: `downloads/`, `uploads/`, `<pipeline-slug>/outputs/`,
   `previews/<session-id>/<config-slug>/`; hidden work: `.enhancia/work/<item-id>/`,
-  `.enhancia/work/sessions/<session-id>/`. User-supplied paths must go through `paths.py` safety
-  checks; hidden paths are not directly accessible.
-- **Previews.** Media is never handed directly to the browser. `media.py` extracts preview clips
-  and renders cached side-by-side H.264/AAC comparison proxies via ffmpeg; `proxies.py` caches
+  `.enhancia/work/sessions/<session-id>/`, `.enhancia/work/uploads/` (transient staging).
+  User-supplied paths must go through `paths.py` safety checks; hidden paths are not directly
+  accessible.
+- **Preview source preview.** `POST /api/source-proxy` renders a cached browser-playable
+  H.264/AAC window for a library source and returns its full duration; it is streamed through the
+  same `/api/proxies/{id}` byte-range route. `SourceRangePicker.svelte` shows the video preview plus
+  a full-duration timeline with draggable start/end handles and a movable selected range, syncing
+  the numeric timestamp/duration fields and reloading the proxy window (debounced) as the range
+  changes. URL preview sources use numeric trim fields before download.
+- **Previews.** A preview session source may be a library path or an uploaded file; URL preview
+  sources download into `downloads/` via the normal `start_download`-style runtime action
+  (`start_preview_download`) and progress updates before clip extraction. `clip_status` includes
+  `download_pending`/`downloading`; deleting a session cancels an in-flight source download and
+  removes its staging. Media is never handed directly to the browser. `media.py` extracts preview
+  clips and renders cached side-by-side H.264/AAC comparison proxies via ffmpeg; `proxies.py` caches
   them by file identity, timestamp, duration, audio side and per-file offsets. Per-file offsets
   are required so a preview clip extracted at timestamp `T` (starting at 0) aligns with the full
-  original at `T`. Byte-range streaming in `api.py` is required for seeking.
+  original at `T`. Comparison proxies encode each side at the maximum display resolution of the
+  two inputs (respecting SAR) with Lanczos scaling; source preview proxies stay at 1280x720.
+  Proxy timelines use actual video-packet duration (not container duration, which can include
+  longer subtitle packets) and comparison stacks terminate on the shortest video input.
+  Byte-range streaming in `api.py` is required for seeking. The comparison viewer supports loop
+  playback (button/L key), in-popup left/right source selection and preserves playback position,
+  play state, zoom, pan, divider and loop when switching sides. Loop playback is handled by the
+  viewer across proxy windows so it always wraps the full clip to timestamp 0. The canvas retains
+  its last drawn frame while video is seeking or a new proxy window is loading to avoid black
+  flicker.
 - **Frontend.** Svelte + TypeScript + Vite SPA in `frontend/`, built into
   `enhancia_server/static/` (ignored by git). Plain CSS, no UI kit or state library; use the
-  `appState` SSE store and small typed API module. The canvas comparison viewer draws both halves
-  of the single side-by-side proxy stream so playback, seek and frame stepping stay aligned.
+  `appState` SSE store and small typed API module. Shared `PageHeader` and inline-SVG `Icon`
+  components keep page chrome consistent; `lib/router.ts` owns hash routing for view, tab,
+  selection, modal, inspector and compare state; `lib/schedule.ts` computes live schedule status.
+  The shell runs a three-surface sidebar (`Work`, `Media`, `Setup`) under a persistent status/New
+  work top bar and shared inspector drawer. Work combines active lanes and history using shared
+  `WorkRow`/`ActionMenu` components; Media tabs Library and Review; Setup tabs Pipelines and
+  Schedule & Workers. `WorkComposer` replaces separate full-run and preview modals with one
+  Full run / Preview composer. The canvas comparison viewer draws both halves of the single
+  side-by-side proxy stream so playback, seek and frame stepping stay aligned; all compare entry
+  points launch it with its own left/right selectors. Narrow layouts compact the sidebar/topbar,
+  stack panels, reorder Review to show the player before candidates and make modals/comparison
+  full-screen (covered by the mobile Playwright smoke test).
 - **Keep it small.** Prefer stdlib and small modules; no speculative features, no speculative
   configuration, no new dependency unless it clearly removes complexity. Keep `REQUIREMENTS.md`,
   `SPECIFICATIONS.md`, `README.md` and this file in sync with behavior changes.
@@ -88,8 +136,8 @@ how the repository is organised and how to change it safely.
 | Runtime config from env | `enhancia_server/config.py` |
 | Domain errors | `enhancia_server/errors.py` |
 | Process entry point | `enhancia_server/__main__.py` |
-| Frontend SPA | `frontend/src/` (`App.svelte`, `app.css`, `lib/api.ts`, `lib/types.ts`, `lib/stores.ts`, `lib/format.ts`, components, views) |
-| Frontend unit tests | `frontend/src/lib/format.test.ts` |
+| Frontend SPA | `frontend/src/` (`App.svelte`, `app.css`, `lib/api.ts`, `lib/types.ts`, `lib/stores.ts`, `lib/router.ts`, `lib/format.ts`, `lib/schedule.ts`, `lib/compare.ts`, components, views `Work`/`Media`/`Setup` plus tab views) |
+| Frontend unit tests | `frontend/src/lib/format.test.ts`, `frontend/src/lib/schedule.test.ts`, `frontend/src/lib/router.test.ts` |
 | Browser smoke tests | `frontend/e2e/app.spec.ts`, `e2e/run_e2e_server.py` |
 | Backend tests | `tests/test_*.py`, shared fixtures in `tests/conftest.py`, fake worker in `tests/fake_worker.py` |
 | Packaging | `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.env.example`, `requirements*.txt`, `frontend/package*.json` |
@@ -138,8 +186,12 @@ docker compose config
   alive; do not replace this with mocks of the database.
 - Frontend unit tests are Vitest only for pure helpers; Playwright runs the real server with
   auto-completing fake workers (`e2e/run_e2e_server.py`) and real ffmpeg proxy generation. The
-  smoke suite covers pipeline editing, queue drag/promote/completion, preview comparison,
-  pipeline-save race, item pipeline/output editing, settings in-flight locking and URL validation.
+  smoke suite covers the three-surface shell and status popovers, unified Full run/Preview work
+  composer, pipeline editing, Work queue drag/promote/completion and history inspector/actions,
+  preview Review comparison with in-popup left/right selection and pipeline-snapshot inspection,
+  pipeline-save race, item pipeline/output editing, settings in-flight locking and conditional
+  schedule sections, URL validation, browser file uploads, preview upload/URL sources, the visual
+  source range selector and library rename/delete management.
 - Do not weaken tests to make a change pass. When fixing a bug, add a focused regression test.
 - GPU integration tests with the real worker containers are manual/pre-release (see
   `REQUIREMENTS.md`); they cannot run in this environment.

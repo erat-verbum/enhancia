@@ -41,7 +41,6 @@ class WorkerSpec:
     id: str
     label: str
     default_url: str
-    default_window_restricted: bool
     options: tuple[OptionSpec, ...] = field(default_factory=tuple)
 
     def to_public(self) -> dict[str, Any]:
@@ -49,7 +48,6 @@ class WorkerSpec:
             "id": self.id,
             "label": self.label,
             "default_url": self.default_url,
-            "default_window_restricted": self.default_window_restricted,
             # no_mux is accepted as false for compatibility but cannot produce the MKV stages need.
             "options": [spec.to_public() for spec in self.options if spec.key != "no_mux"],
         }
@@ -92,7 +90,6 @@ WORKER_SPECS: dict[str, WorkerSpec] = {
             id="realviformer",
             label="RealViformer",
             default_url="http://realviformer:8080",
-            default_window_restricted=True,
             options=(
                 OptionSpec("mode", "Mode", "enum", default="4x-3x", choices=("4x", "4x-2x", "4x-3x")),
                 _grain_option(),
@@ -109,7 +106,6 @@ WORKER_SPECS: dict[str, WorkerSpec] = {
             id="flashvsrplus",
             label="FlashVSR+",
             default_url="http://flashvsrplus:8080",
-            default_window_restricted=True,
             options=(
                 OptionSpec(
                     "mode",
@@ -133,7 +129,6 @@ WORKER_SPECS: dict[str, WorkerSpec] = {
             id="subtitleconverter",
             label="Subtitle converter",
             default_url="http://subtitleconverter:8080",
-            default_window_restricted=False,
             options=(
                 OptionSpec("langs", "Languages", "string_list", description="Three-letter codes; empty means all eligible."),
                 OptionSpec("tracks", "Track IDs", "integer_list", minimum=1, description="Subtitle track IDs; empty means all eligible."),
@@ -247,15 +242,9 @@ def validate_stage(stage: Any) -> dict[str, Any]:
     if not isinstance(worker, str) or worker not in WORKER_SPECS:
         raise ValueError(f"unknown worker type: {worker}")
     options = validate_options(worker, stage.get("options", {}))
-    window_restricted = stage.get(
-        "window_restricted", WORKER_SPECS[worker].default_window_restricted
-    )
-    if not isinstance(window_restricted, bool):
-        raise ValueError("window_restricted must be a boolean")
     return {
         "worker": worker,
         "options": options,
-        "window_restricted": window_restricted,
     }
 
 

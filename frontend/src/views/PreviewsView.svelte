@@ -1,99 +1,164 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { get } from 'svelte/store';
   import { api, cleanStages } from '../lib/api';
+  import { buildCompareOptions, pipelineDisplayName } from '../lib/compare';
   import CandidateEditor from '../lib/components/CandidateEditor.svelte';
-  import LibraryPicker from '../lib/components/LibraryPicker.svelte';
-  import { basename, formatClock, statusLabel } from '../lib/format';
-  import { openCompare } from '../lib/stores';
+  import WorkRow from '../lib/components/WorkRow.svelte';
+  import { basename, formatClock, isTerminal, statusLabel } from '../lib/format';
+  import { navigate, route } from '../lib/router';
+  import { openCompare, pendingPreviewSession } from '../lib/stores';
   import type {
+    ActionMenuItem,
     AppState,
     CandidateDraft,
     Item,
-    LibraryEntry,
     PreviewSession,
     StageSpec,
   } from '../lib/types';
 
   export let state: AppState;
 
-  let selectedId: string | null = null;
-  let sourceRel = '';
-  let timestamp = 0;
-  let duration = 5;
-  let draftKey = 0;
-  let candidates: CandidateDraft[] = [blankCandidate(0)];
   let error = '';
   let message = '';
-  let submitting = false;
-  let leftPick = '__original__';
-  let rightPick = '';
+  let pendingSessionId: string | null = null;
+  let lastPending: string | null = null;
+  let deletedSessionIds = new Set<string>();
+  let draftKey = 0;
   let extraCandidate: CandidateDraft = blankExtraCandidate();
   let extraError = '';
   let addingExtra = false;
-  let pendingSessionId: string | null = null;
-  let deletedSessionIds = new Set<string>();
-  let anyLeft = '';
-  let anyRight = '';
-
-  interface CompareEntry {
-    key: string;
-    relpath: string;
-    label: string;
-    offset: number;
-  }
+  let viewerKey: string | null = null;
+  let viewerUserPicked = false;
+  let currentSessionId: string | null = null;
+  let viewerProxyUrl = '';
+  let viewerLoading = false;
+  let viewerError = '';
+  let viewerLoadSeq = 0;
+  let loadedViewerKey = '';
 
   $: sessions = state.preview_sessions;
   $: liveSessions = sessions.filter((session) => !deletedSessionIds.has(session.id));
-  $: if (
-    pendingSessionId &&
-    (selectedId === null || selectedId === pendingSessionId) &&
-    liveSessions.some((session) => session.id === pendingSessionId)
-  ) {
-    selectedId = pendingSessionId;
+  $: liveIds = liveSessions.map((session) => session.id).join('|');
+  $: if ($pendingPreviewSession) {
+    if ($pendingPreviewSession !== lastPending) {
+      lastPending = $pendingPreviewSession;
+      pendingSessionId = $pendingPreviewSession;
+      message = 'Preview session created.';
+    }
+  }
+  $: if (pendingSessionId && liveIds.split('|').includes(pendingSessionId)) {
     pendingSessionId = null;
+    lastPending = null;
+    pendingPreviewSession.set(null);
   }
-  $: if (selectedId && selectedId !== pendingSessionId && !liveSessions.some((session) => session.id === selectedId)) {
-    selectedId = null;
+  $: routeView = $route.view;
+  $: routeMedia = $route.mediaTab;
+  $: routeSession = routeView === 'media' && routeMedia === 'review' ? $route.previewSession : null;
+  $: if (routeView === 'media' && routeMedia === 'review') {
+    syncRouteSelection(routeSession, $pendingPreviewSession);
   }
-  $: if (!selectedId && !pendingSessionId && liveSessions.length > 0) selectedId = liveSessions[0].id;
-  $: selectedSession = liveSessions.find((session) => session.id === selectedId) ?? null;
+  $: selectedSession = chooseSession(liveSessions, routeSession, $pendingPreviewSession);
   $: sessionItems = selectedSession
     ? selectedSession.candidates
         .map((candidate) => state.items.find((item) => item.id === candidate.item_id))
         .filter((item): item is Item => Boolean(item))
     : [];
-  $: availableKeys = ['__original__', ...sessionItems.filter((i) => i.status === 'completed').map((i) => i.id)];
-  $: if (selectedSession && !availableKeys.includes(leftPick)) leftPick = '__original__';
-  $: if (selectedSession && !availableKeys.includes(rightPick)) {
-    rightPick = sessionItems.find((i) => i.status === 'completed')?.id ?? '';
-  }
-  $: if (extraCandidate.mode === 'template' && !extraCandidate.pipeline_id && state.pipelines.length > 0) {
-    extraCandidate.pipeline_id = state.pipelines[0].id;
-  }
-  $: compareEntries = buildCompareEntries(state);
+  $: completedItems = sessionItems.filter((item) => item.status === 'completed');
+  $: compareEntries = buildCompareOptions(state);
 
-  function blankCandidate(index: number): CandidateDraft {
-    return {
-      key: ++draftKey,
-      label: `Config ${index + 1}`,
-      mode: 'template',
-      pipeline_id: state.pipelines[0]?.id ?? '',
-      stages: [],
-    };
-  }
-
-  function blankCustomStages(): StageSpec[] {
-    const schema = state.workers.find((worker) => worker.id === 'realviformer')?.schema;
-    const options: Record<string, unknown> = {};
-    for (const option of schema?.options ?? []) {
-      if (option.has_default) options[option.key] = structuredClone(option.default);
+  $: if (!selectedSession) {
+    if (currentSessionId !== null) {
+      currentSessionId = null;
+      viewerKey = null;
+      viewerUserPicked = false;
     }
-    return [
-      {
-        worker: (schema?.id ?? 'realviformer') as StageSpec['worker'],
-        options,
-        window_restricted: schema?.default_window_restricted ?? true,
-      },
-    ];
+  } else {
+    if (selectedSession.id !== currentSessionId) {
+      currentSessionId = selectedSession.id;
+      viewerUserPicked = false;
+      viewerKey = null;
+    }
+    if (
+      viewerKey === null ||
+      (viewerKey !== '__original__' && !sessionItems.some((item) => item.id === viewerKey))
+    ) {
+      viewerKey = completedItems[0]?.id ?? '__original__';
+    } else if (!viewerUserPicked && viewerKey === '__original__' && completedItems.length > 0) {
+      viewerKey = completedItems[0].id;
+    }
+  }
+
+  $: viewerItem =
+    viewerKey && viewerKey !== '__original__'
+      ? (sessionItems.find((item) => item.id === viewerKey) ?? null)
+      : null;
+  $: viewerIsOriginal = viewerKey === '__original__';
+  $: viewerPath = !selectedSession
+    ? ''
+    : viewerIsOriginal
+      ? selectedSession.source_relpath
+      : viewerItem?.status === 'completed'
+        ? viewerItem.output_relpath
+        : '';
+  $: viewerOffset = selectedSession && viewerIsOriginal ? selectedSession.timestamp : 0;
+  $: viewerDuration = selectedSession ? selectedSession.duration : 0;
+  $: viewerRequestKey =
+    selectedSession && viewerKey
+      ? `${selectedSession.id}|${viewerKey}|${viewerPath}|${viewerPath ? viewerOffset : 0}|${
+          viewerPath ? viewerDuration : 0
+        }`
+      : '';
+  $: if (viewerRequestKey !== loadedViewerKey) {
+    loadedViewerKey = viewerRequestKey;
+    void loadViewerProxy(viewerPath, viewerOffset, viewerDuration);
+  }
+
+  onDestroy(() => {
+    viewerLoadSeq += 1;
+  });
+
+  function chooseSession(
+    list: PreviewSession[],
+    requestedId: string | null,
+    pendingId: string | null,
+  ): PreviewSession | null {
+    if (requestedId) {
+      const requested = list.find((session) => session.id === requestedId);
+      if (requested) return requested;
+      if (requestedId === pendingId || requestedId === pendingSessionId) return list[0] ?? null;
+    }
+    return list[0] ?? null;
+  }
+
+  function syncRouteSelection(requestedId: string | null, pendingId: string | null) {
+    const ids = liveSessions.map((session) => session.id);
+    if (
+      requestedId &&
+      (ids.includes(requestedId) ||
+        requestedId === pendingId ||
+        requestedId === pendingSessionId)
+    ) {
+      return;
+    }
+    queueMicrotask(() => {
+      const current = get(route);
+      if (current.view !== 'media' || current.mediaTab !== 'review') return;
+      const freshIds = liveSessions.map((session) => session.id);
+      const currentId = current.previewSession;
+      if (
+        currentId &&
+        (freshIds.includes(currentId) ||
+          currentId === pendingId ||
+          currentId === pendingSessionId)
+      ) {
+        return;
+      }
+      const target = freshIds[0] ?? null;
+      if (currentId !== target) {
+        navigate({ previewSession: target }, { replace: true });
+      }
+    });
   }
 
   function blankExtraCandidate(): CandidateDraft {
@@ -106,20 +171,19 @@
     };
   }
 
-  function addCandidate(mode: 'template' | 'custom') {
-    const draft = blankCandidate(candidates.length);
-    draft.mode = mode;
-    if (mode === 'custom') draft.stages = blankCustomStages();
-    candidates = [...candidates, draft];
-  }
-
-  function removeCandidate(index: number) {
-    candidates = candidates.filter((_, i) => i !== index);
-  }
-
-  function pickSource(entry: LibraryEntry) {
-    sourceRel = entry.relpath;
+  function openComposer() {
     error = '';
+    message = '';
+    navigate({
+      view: 'media',
+      mediaTab: 'review',
+      previewNew: true,
+      previewSource: null,
+      newJob: false,
+      jobSource: null,
+      compare: null,
+      itemId: null,
+    });
   }
 
   function candidatePayload(candidate: CandidateDraft, fallbackLabel: string) {
@@ -128,40 +192,13 @@
     return { label, stages: cleanStages(candidate.stages) as StageSpec[] };
   }
 
-  function payloadCandidates() {
-    return candidates.map((candidate, index) =>
-      candidatePayload(candidate, `Config ${index + 1}`),
-    );
+  function selectSession(session: PreviewSession) {
+    navigate({ previewSession: session.id });
   }
 
-  async function createSession() {
-    error = '';
-    message = '';
-    if (!sourceRel) {
-      error = 'Select a library source file first.';
-      return;
-    }
-    if (candidates.length === 0) {
-      error = 'Add at least one candidate configuration.';
-      return;
-    }
-    submitting = true;
-    try {
-      const session = (await api.createPreviewSession({
-        source_relpath: sourceRel,
-        timestamp: Number(timestamp) || 0,
-        duration: Number(duration) || 5,
-        candidates: payloadCandidates(),
-      })) as PreviewSession;
-      pendingSessionId = session.id;
-      selectedId = session.id;
-      message = 'Preview session created. The clip will be prepared, then candidates render in order.';
-      candidates = [blankCandidate(0)];
-    } catch (exc) {
-      error = exc instanceof Error ? exc.message : String(exc);
-    } finally {
-      submitting = false;
-    }
+  function selectSessionById(id: string) {
+    if (!id || id === selectedSession?.id) return;
+    navigate({ previewSession: id });
   }
 
   async function deleteSession(session: PreviewSession) {
@@ -169,9 +206,18 @@
     error = '';
     try {
       await api.deletePreviewSession(session.id);
-      deletedSessionIds = new Set([...deletedSessionIds, session.id]);
-      selectedId = null;
-      pendingSessionId = null;
+      const nextDeleted = new Set([...deletedSessionIds, session.id]);
+      deletedSessionIds = nextDeleted;
+      if (pendingSessionId === session.id) {
+        pendingSessionId = null;
+        lastPending = null;
+        pendingPreviewSession.set(null);
+      }
+      const remaining = state.preview_sessions.filter((entry) => !nextDeleted.has(entry.id));
+      const next = remaining[0] ?? null;
+      if ($route.previewSession === session.id) {
+        navigate({ previewSession: next?.id ?? null }, { replace: true });
+      }
       message = 'Preview session deleted.';
     } catch (exc) {
       error = exc instanceof Error ? exc.message : String(exc);
@@ -185,6 +231,18 @@
     } catch (exc) {
       error = exc instanceof Error ? exc.message : String(exc);
     }
+  }
+
+  function candidateMenu(item: Item): ActionMenuItem[] {
+    const menu: ActionMenuItem[] = [];
+    if (item.can_cancel) {
+      menu.push({
+        label: 'Cancel render',
+        danger: true,
+        onSelect: () => cancelRender(item),
+      });
+    }
+    return menu;
   }
 
   async function addExtraCandidate() {
@@ -208,308 +266,498 @@
     }
   }
 
-  function buildCompareEntries(current: AppState): CompareEntry[] {
-    const entries: CompareEntry[] = [];
-    const seen = new Set<string>();
-    const add = (relpath: string, label: string, offset: number) => {
-      const key = `${relpath}|${offset}`;
-      if (!relpath || seen.has(key)) return;
-      seen.add(key);
-      entries.push({ key, relpath, label, offset });
+  function selectViewer(key: string) {
+    viewerKey = key;
+    viewerUserPicked = true;
+  }
+
+  async function loadViewerProxy(path: string, offset: number, duration: number) {
+    const seq = ++viewerLoadSeq;
+    viewerError = '';
+    if (!path) {
+      viewerProxyUrl = '';
+      viewerLoading = false;
+      return;
+    }
+    viewerLoading = true;
+    viewerProxyUrl = '';
+    try {
+      const info = await api.createSourceProxy(path, offset, duration);
+      if (seq !== viewerLoadSeq) return;
+      viewerProxyUrl = info.url;
+      viewerLoading = false;
+    } catch (exc) {
+      if (seq !== viewerLoadSeq) return;
+      viewerLoading = false;
+      viewerError = exc instanceof Error ? exc.message : String(exc);
+    }
+  }
+
+  function compareCurrent() {
+    if (!selectedSession) return;
+    error = '';
+    const original = {
+      relpath: selectedSession.source_relpath,
+      label: `Original (${basename(selectedSession.source_relpath)})`,
+      offset: selectedSession.timestamp,
     };
-    for (const session of current.preview_sessions) {
-      add(
-        session.source_relpath,
-        `Source @ ${formatClock(session.timestamp)} — ${basename(session.source_relpath)}`,
-        session.timestamp,
-      );
-      for (const candidate of session.candidates) {
-        const item = current.items.find((candidateItem) => candidateItem.id === candidate.item_id);
-        if (item && item.status === 'completed') {
-          add(item.output_relpath, `Preview: ${candidate.label}`, 0);
-        }
-      }
-    }
-    for (const item of current.items.filter((currentItem) => currentItem.kind === 'full')) {
-      add(item.source_relpath, `Source — ${item.label}`, 0);
-      if (item.status === 'completed') {
-        add(
-          item.output_relpath,
-          `Output — ${item.label} (${item.pipeline_snapshot.name})`,
-          0,
-        );
-      }
-    }
-    return entries;
-  }
-
-  function compareAny() {
-    const left = compareEntries.find((entry) => entry.key === anyLeft);
-    const right = compareEntries.find((entry) => entry.key === anyRight);
-    if (!left || !right) return;
-    if (left.key === right.key) {
-      error = 'Choose two different videos to compare.';
+    const candidate =
+      viewerItem && viewerItem.status === 'completed'
+        ? viewerItem
+        : completedItems[0] ?? null;
+    if (candidate && candidate.output_relpath && candidate.output_relpath !== original.relpath) {
+      openCompare({
+        left: original.relpath,
+        right: candidate.output_relpath,
+        leftLabel: original.label,
+        rightLabel: `${candidate.label} — ${pipelineDisplayName(candidate)}`,
+        leftOffset: original.offset,
+        rightOffset: 0,
+      });
       return;
     }
-    error = '';
+    const current =
+      viewerPath && !viewerIsOriginal && viewerItem
+        ? {
+            relpath: viewerPath,
+            label: `${viewerItem.label} — ${pipelineDisplayName(viewerItem)}`,
+            offset: 0,
+          }
+        : original;
+    const fallback = compareEntries.find((entry) => entry.relpath !== current.relpath);
+    if (!fallback) {
+      error = 'Complete a render or add another video before comparing.';
+      return;
+    }
     openCompare({
-      left: left.relpath,
-      right: right.relpath,
-      leftLabel: left.label,
-      rightLabel: right.label,
-      leftOffset: left.offset,
-      rightOffset: right.offset,
+      left: current.relpath,
+      right: fallback.relpath,
+      leftLabel: current.label,
+      rightLabel: fallback.label,
+      leftOffset: current.offset,
+      rightOffset: fallback.offset,
     });
   }
 
-  function resolvePick(key: string): { relpath: string; label: string; offset: number } | null {
-    if (!selectedSession) return null;
-    if (key === '__original__') {
-      return {
-        relpath: selectedSession.source_relpath,
-        label: 'Original',
-        offset: selectedSession.timestamp,
-      };
-    }
-    const item = sessionItems.find((candidateItem) => candidateItem.id === key);
-    if (!item || item.status !== 'completed') return null;
-    return { relpath: item.output_relpath, label: item.label, offset: 0 };
+  function clipBadgeClass(status: PreviewSession['clip_status']): string {
+    if (status === 'ready') return 'status-completed';
+    if (status === 'failed') return 'status-failed';
+    if (status === 'downloading' || status === 'preparing') return 'status-running';
+    return 'status-queued';
   }
 
-  function comparePicks() {
-    const left = resolvePick(leftPick);
-    const right = resolvePick(rightPick);
-    if (!left || !right) return;
-    if (left.relpath === right.relpath) {
-      error = 'Choose two different videos to compare.';
-      return;
+  function clipStatusText(session: PreviewSession): string {
+    if (session.clip_status === 'downloading') {
+      return `downloading ${Math.round(session.download_progress)}%`;
     }
-    error = '';
-    openCompare({
-      left: left.relpath,
-      right: right.relpath,
-      leftLabel: left.label,
-      rightLabel: right.label,
-      leftOffset: left.offset,
-      rightOffset: right.offset,
-    });
+    if (session.clip_status === 'download_pending') return 'download queued';
+    if (session.clip_status === 'ready' || session.clip_status === 'failed') {
+      return session.clip_status;
+    }
+    return `${statusLabel(session.clip_status)}…`;
+  }
+
+  function sessionOptionLabel(session: PreviewSession): string {
+    return `${basename(session.source_relpath)} · ${clipStatusText(session)} · @ ${formatClock(
+      session.timestamp,
+    )} · ${session.duration}s · ${session.candidates.length} candidate${
+      session.candidates.length === 1 ? '' : 's'
+    }`;
   }
 </script>
 
-<div class="page previews-layout">
-  <div class="previews-main">
-    <section class="panel">
-      <h2>Preview sessions</h2>
-      <p class="muted small">
-        Compare configurations on a short clip before committing to a full run. Preview renders
-        preempt full-run jobs and ignore time windows. Clips are 1–30 seconds.
-      </p>
-      {#if error}<p class="error">{error}</p>{/if}
-      {#if message}<p class="success">{message}</p>{/if}
-
-      <div class="form-grid">
-        <div class="field">
-          <span class="option-label">Source</span>
-          <code class="readonly-value">{sourceRel || 'none selected'}</code>
-        </div>
-        <label class="field">
-          <span class="option-label">Start timestamp (seconds)</span>
-          <input type="number" min="0" step="0.1" bind:value={timestamp} />
+<div class="media-view review-view">
+  {#if liveSessions.length > 0}
+    <div class="review-toolbar">
+      {#if liveSessions.length > 1}
+        <label class="inline-field review-session-picker">
+          Session
+          <select
+            value={selectedSession?.id ?? ''}
+            onchange={(event) => selectSessionById(event.currentTarget.value)}
+          >
+            {#each liveSessions as session (session.id)}
+              <option value={session.id}>{sessionOptionLabel(session)}</option>
+            {/each}
+          </select>
         </label>
-        <label class="field">
-          <span class="option-label">Clip duration (seconds, max 30)</span>
-          <input type="number" min="0.1" max="30" step="0.1" bind:value={duration} />
-        </label>
-      </div>
-      <details class="library-details">
-        <summary>Browse library for source file</summary>
-        <LibraryPicker onSelect={pickSource} selectedPath={sourceRel || null} />
-      </details>
-
-      <h3>Candidate configurations</h3>
-      {#each candidates as candidate, index (candidate.key)}
-        <CandidateEditor
-          {candidate}
-          {state}
-          {index}
-          disabled={submitting}
-          onRemove={() => removeCandidate(index)}
-        />
-      {/each}
-      <div class="actions-row">
-        <button type="button" class="secondary" disabled={submitting} onclick={() => addCandidate('template')}>
-          + Template candidate
-        </button>
-        <button type="button" class="secondary" disabled={submitting} onclick={() => addCandidate('custom')}>
-          + Custom candidate
-        </button>
-        <button type="button" class="primary" disabled={submitting} onclick={createSession}>
-          {submitting ? 'Creating…' : 'Create preview session'}
-        </button>
-      </div>
-    </section>
-
-    {#if selectedSession}
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Session: {basename(selectedSession.source_relpath)}</h2>
-          <button type="button" class="danger" onclick={() => deleteSession(selectedSession)}>
-            Delete session
-          </button>
-        </div>
-        <div class="detail-grid">
-          <div><span class="detail-label">Source</span><code>{selectedSession.source_relpath}</code></div>
-          <div><span class="detail-label">Timestamp</span>{formatClock(selectedSession.timestamp)}</div>
-          <div><span class="detail-label">Duration</span>{selectedSession.duration}s</div>
-          <div>
-            <span class="detail-label">Clip</span>
-            {#if selectedSession.clip_status === 'ready'}
-              <span class="badge status-completed">ready</span>
-            {:else if selectedSession.clip_status === 'failed'}
-              <span class="badge status-failed">failed</span>
-            {:else}
-              <span class="badge status-running">{selectedSession.clip_status}…</span>
-            {/if}
-          </div>
-        </div>
-        {#if selectedSession.clip_error}<p class="error">{selectedSession.clip_error}</p>{/if}
-
-        <h3>Renders</h3>
-        {#if sessionItems.length === 0}
-          <p class="muted">No candidates.</p>
-        {/if}
-        <div class="preview-renders">
-          {#each selectedSession.candidates as candidate}
-            {@const item = state.items.find((candidateItem) => candidateItem.id === candidate.item_id)}
-            {#if item}
-              <div class="preview-render-row">
-                <div class="render-main">
-                  <strong>{candidate.label}</strong>
-                  <span class={`badge status-${item.status}`}>{statusLabel(item.status)}</span>
-                  {#if item.wait_reason}<span class="wait-reason">{item.wait_reason}</span>{/if}
-                  <span class="muted small">{item.pipeline_snapshot.stages.map((s) => s.worker).join(' → ')}</span>
-                </div>
-                <div class="progress-track">
-                  <div class="progress-fill" style={`width: ${item.percent}%`}></div>
-                </div>
-                {#if item.error}<p class="error small">{item.error}</p>{/if}
-                {#if item.status === 'completed'}
-                  <code class="small">{item.output_relpath}</code>
-                {/if}
-                {#if item.can_cancel}
-                  <div class="card-actions">
-                    <button type="button" class="danger small" onclick={() => cancelRender(item)}>Cancel render</button>
-                  </div>
-                {/if}
-              </div>
-            {/if}
-          {/each}
-        </div>
-
-        <h3>Compare</h3>
-        <div class="compare-picker">
-          <label class="field">
-            <span class="option-label">Left</span>
-            <select bind:value={leftPick}>
-              <option value="__original__">Original ({basename(selectedSession.source_relpath)})</option>
-              {#each sessionItems.filter((item) => item.status === 'completed') as item}
-                <option value={item.id}>{item.label}</option>
-              {/each}
-            </select>
-          </label>
-          <label class="field">
-            <span class="option-label">Right</span>
-            <select bind:value={rightPick}>
-              <option value="">— choose —</option>
-              <option value="__original__">Original ({basename(selectedSession.source_relpath)})</option>
-              {#each sessionItems.filter((item) => item.status === 'completed') as item}
-                <option value={item.id}>{item.label}</option>
-              {/each}
-            </select>
-          </label>
-          <button type="button" class="primary" disabled={!rightPick} onclick={comparePicks}>Compare</button>
-        </div>
-
-        <div class="add-candidate-row">
-          <h4>Add another candidate</h4>
-          <CandidateEditor
-            candidate={extraCandidate}
-            {state}
-            index={selectedSession.candidates.length}
-            disabled={addingExtra}
-            onRemove={() => (extraCandidate = blankExtraCandidate())}
-          />
-          <div class="actions-row">
-            <button type="button" class="secondary" disabled={addingExtra} onclick={addExtraCandidate}>
-              {addingExtra ? 'Adding…' : 'Add candidate'}
-            </button>
-          </div>
-          {#if extraError}<p class="error small">{extraError}</p>{/if}
-        </div>
-      </section>
-    {:else}
-      <section class="panel">
-        <p class="muted">Create a preview session or select an existing one to see renders and compare.</p>
-      </section>
-    {/if}
-
-    <section class="panel">
-      <h3>Compare any two available videos</h3>
-      <p class="muted small">
-        Compare preview renders, source files and completed full-run outputs across sessions.
-      </p>
-      {#if compareEntries.length < 2}
-        <p class="muted small">Complete at least two videos to enable this comparison.</p>
+      {:else}
+        <span class="muted small">1 preview session</span>
       {/if}
-      <div class="compare-picker">
-        <label class="field">
-          <span class="option-label">Left video</span>
-          <select bind:value={anyLeft}>
-            <option value="">— choose —</option>
-            {#each compareEntries as entry}
-              <option value={entry.key}>{entry.label}</option>
-            {/each}
-          </select>
-        </label>
-        <label class="field">
-          <span class="option-label">Right video</span>
-          <select bind:value={anyRight}>
-            <option value="">— choose —</option>
-            {#each compareEntries as entry}
-              <option value={entry.key}>{entry.label}</option>
-            {/each}
-          </select>
-        </label>
-        <button type="button" class="primary" disabled={!anyLeft || !anyRight} onclick={compareAny}>
-          Compare
-        </button>
-      </div>
-    </section>
-  </div>
+      <button type="button" class="primary small" onclick={openComposer}>
+        + New preview session
+      </button>
+    </div>
+  {/if}
 
-  <aside class="panel preview-sessions-panel">
-    <h2>Sessions</h2>
-    {#if liveSessions.length === 0}
-      <p class="muted small">No preview sessions yet.</p>
-    {/if}
-    <div class="side-list">
-      {#each liveSessions as session}
+  {#if error}<p class="error">{error}</p>{/if}
+  {#if message}<p class="success">{message}</p>{/if}
+
+  {#if selectedSession}
+    <section class="panel review-workspace">
+      <div class="panel-head session-head">
+        <div class="session-heading">
+          <h3 class="truncate">{basename(selectedSession.source_relpath)}</h3>
+          <span class={`badge ${clipBadgeClass(selectedSession.clip_status)}`}>
+            {clipStatusText(selectedSession)}
+          </span>
+        </div>
         <button
           type="button"
-          class="side-item"
-          class:active={selectedId === session.id}
-          onclick={() => {
-            pendingSessionId = null;
-            selectedId = session.id;
-          }}
+          class="danger small"
+          onclick={() => deleteSession(selectedSession)}
         >
-          <strong>{basename(session.source_relpath)}</strong>
-          <span class="muted small">
-            @ {formatClock(session.timestamp)} · {session.duration}s · {session.candidates.length} candidate{session.candidates.length === 1 ? '' : 's'}
-          </span>
-          <span class="muted small">clip: {session.clip_status}</span>
+          Delete session
         </button>
-      {/each}
-    </div>
-  </aside>
+      </div>
+      <div class="session-meta">
+        <code class="truncate" title={selectedSession.source_relpath}>
+          {selectedSession.source_relpath}
+        </code>
+        <span class="muted small clip-meta">
+          clip @ {formatClock(selectedSession.timestamp)} · {selectedSession.duration}s
+        </span>
+      </div>
+      {#if selectedSession.source_url}
+        <div class="session-meta">
+          <span class="detail-label">URL</span>
+          <code class="truncate" title={selectedSession.source_url}>
+            {selectedSession.source_url}
+          </code>
+        </div>
+      {/if}
+      {#if selectedSession.clip_status === 'downloading'}
+        <div class="progress-track">
+          <div
+            class="progress-fill"
+            style={`width: ${selectedSession.download_progress}%`}
+          ></div>
+        </div>
+      {/if}
+      {#if selectedSession.clip_error}<p class="error">{selectedSession.clip_error}</p>{/if}
+
+      <div class="review-body">
+        <div class="review-navigator">
+          <div class="section-head">
+            <h3>Candidates</h3>
+            <span class="muted small">{sessionItems.length} configured</span>
+          </div>
+          <div class="review-list">
+            <button
+              type="button"
+              class="review-original-row"
+              class:active={viewerKey === '__original__'}
+              onclick={() => selectViewer('__original__')}
+            >
+              <strong class="truncate">Original source</strong>
+              <span class="muted small truncate">
+                {formatClock(selectedSession.timestamp)} · {selectedSession.duration}s
+              </span>
+            </button>
+            {#if sessionItems.length === 0}
+              <div class="empty-state compact">
+                <strong>No renders yet</strong>
+                <p>Add a candidate configuration to render it in this session.</p>
+              </div>
+            {:else}
+              {#each sessionItems as item (item.id)}
+                <WorkRow
+                  {item}
+                  variant="candidate"
+                  selected={viewerKey === item.id}
+                  menuItems={candidateMenu(item)}
+                  onSelect={() => selectViewer(item.id)}
+                  onOpen={() => navigate({ itemId: item.id })}
+                />
+              {/each}
+            {/if}
+          </div>
+
+          <details class="add-candidate-row">
+            <summary>Add another candidate</summary>
+            <div class="details-body">
+              <CandidateEditor
+                candidate={extraCandidate}
+                {state}
+                index={selectedSession.candidates.length}
+                disabled={addingExtra}
+                onRemove={() => (extraCandidate = blankExtraCandidate())}
+              />
+              <div class="actions-row">
+                <button
+                  type="button"
+                  class="secondary"
+                  disabled={addingExtra}
+                  onclick={addExtraCandidate}
+                >
+                  {addingExtra ? 'Adding…' : 'Add candidate'}
+                </button>
+              </div>
+              {#if extraError}<p class="error small">{extraError}</p>{/if}
+            </div>
+          </details>
+        </div>
+
+        <div class="review-stage">
+          <div class="review-stage-head">
+            <div class="review-stage-title">
+              <strong>
+                {viewerIsOriginal ? 'Original source' : viewerItem?.label ?? 'Select a render'}
+              </strong>
+              {#if viewerIsOriginal}
+                <span class="muted small">
+                  {formatClock(selectedSession.timestamp)} · {selectedSession.duration}s
+                </span>
+              {:else if viewerItem}
+                <span class="muted small">
+                  {statusLabel(viewerItem.status)} · {viewerItem.pipeline_snapshot.name}
+                </span>
+              {/if}
+            </div>
+            <button
+              type="button"
+              class="secondary small"
+              disabled={viewerLoading || (!completedItems.length && compareEntries.length < 2)}
+              onclick={compareCurrent}
+            >
+              Compare
+            </button>
+          </div>
+          <div class="review-viewer">
+            {#if viewerLoading}
+              <div class="review-viewer-placeholder">Preparing preview…</div>
+            {:else if viewerError}
+              <p class="error small">{viewerError}</p>
+            {:else if viewerProxyUrl}
+              {#key viewerProxyUrl}
+                <video
+                  class="review-video"
+                  src={viewerProxyUrl}
+                  controls
+                  playsinline
+                  preload="metadata"
+                  onerror={() => {
+                    viewerProxyUrl = '';
+                    viewerError = 'The browser could not load the preview video.';
+                  }}
+                ></video>
+              {/key}
+            {:else if viewerItem && viewerItem.status !== 'completed'}
+              <div class="review-viewer-placeholder">
+                Render is {statusLabel(viewerItem.status)}. The preview video is available once
+                it completes.
+              </div>
+            {:else}
+              <div class="review-viewer-placeholder">
+                Select a completed render or the original source to preview.
+              </div>
+            {/if}
+          </div>
+        </div>
+      </div>
+    </section>
+  {:else}
+    <section class="panel">
+      <div class="empty-state compact">
+        <strong>No preview sessions yet</strong>
+        <p>Create a preview session to render pipeline candidates and compare them here.</p>
+        <button type="button" class="primary small" onclick={openComposer}>
+          + New preview session
+        </button>
+      </div>
+    </section>
+  {/if}
 </div>
+
+<style>
+  .media-view {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+    min-width: 0;
+  }
+
+  .review-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.55rem 0.75rem;
+  }
+
+  .review-session-picker {
+    min-width: 0;
+    flex: 1 1 360px;
+  }
+
+  .review-session-picker select {
+    min-width: 0;
+    flex: 1 1 auto;
+    max-width: 640px;
+  }
+
+  .session-head {
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .session-heading {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+
+  .session-heading h3 {
+    margin: 0;
+    font-size: 1.05rem;
+  }
+
+  .session-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem 0.65rem;
+    padding: 0.45rem 0.6rem;
+    background: #11161d;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-sm);
+    min-width: 0;
+  }
+
+  .session-meta code {
+    flex: 1 1 220px;
+    background: transparent;
+    padding: 0;
+    min-width: 0;
+  }
+
+  .clip-meta {
+    white-space: nowrap;
+  }
+
+  .review-workspace {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .review-body {
+    display: grid;
+    grid-template-columns: minmax(210px, 270px) minmax(0, 1fr);
+    gap: 0.85rem;
+    align-items: start;
+  }
+
+  @media (max-width: 900px) {
+    .review-body {
+      grid-template-columns: 1fr;
+    }
+
+    .review-stage {
+      order: -1;
+    }
+  }
+
+  .review-navigator {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    min-width: 0;
+  }
+
+  .review-navigator .section-head {
+    justify-content: flex-start;
+    gap: 0.45rem;
+  }
+
+  .review-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+
+  .review-original-row {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.12rem;
+    width: 100%;
+    padding: 0.55rem;
+    text-align: left;
+    background: #11161d;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-sm);
+  }
+
+  .review-original-row:hover {
+    background: var(--panel-2);
+  }
+
+  .review-original-row.active {
+    border-color: rgba(105, 167, 255, 0.55);
+    background: var(--accent-soft);
+  }
+
+  .add-candidate-row > summary {
+    cursor: pointer;
+    color: var(--accent);
+    font-size: 0.86rem;
+    font-weight: 600;
+  }
+
+  .add-candidate-row .details-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    margin-top: 0.55rem;
+  }
+
+  .review-stage {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+
+  .review-stage-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+  }
+
+  .review-stage-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 0.55rem;
+    min-width: 0;
+  }
+
+  .review-viewer {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 260px;
+    background: #05070a;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+
+  .review-video {
+    display: block;
+    width: 100%;
+    max-height: 66vh;
+    background: #000;
+  }
+
+  .review-viewer-placeholder {
+    color: var(--text-muted);
+    font-size: 0.86rem;
+    padding: 2rem 1rem;
+    text-align: center;
+  }
+</style>

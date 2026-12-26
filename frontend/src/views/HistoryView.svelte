@@ -1,16 +1,24 @@
 <script lang="ts">
   import { api } from '../lib/api';
-  import { formatDateTime, formatDuration, isTerminal, statusLabel } from '../lib/format';
+  import WorkRow from '../lib/components/WorkRow.svelte';
+  import { isTerminal } from '../lib/format';
+  import { navigate } from '../lib/router';
   import { openCompare } from '../lib/stores';
-  import type { AppState, Item } from '../lib/types';
+  import type { ActionMenuItem, AppState, Item } from '../lib/types';
 
   export let state: AppState;
 
   let filterStatus = 'all';
   let search = '';
-  let expandedId: string | null = null;
   let error = '';
   let busyIds = new Set<string>();
+
+  $: filtersActive = filterStatus !== 'all' || search.trim() !== '';
+
+  function clearFilters() {
+    filterStatus = 'all';
+    search = '';
+  }
 
   $: terminalItems = state.items
     .filter((item) => item.kind === 'full' && isTerminal(item.status))
@@ -64,121 +72,131 @@
       rightLabel: item.pipeline_snapshot.name,
     });
   }
+
+  function historyMenu(item: Item): ActionMenuItem[] {
+    const items: ActionMenuItem[] = [];
+    if (item.status === 'completed') {
+      items.push({ label: 'Compare', onSelect: () => compare(item) });
+    }
+    if (item.can_rerun) {
+      items.push({
+        label: 'Re-run · Normal queue',
+        disabled: busyIds.has(item.id),
+        onSelect: () => {
+          void rerun(item, 'normal');
+        },
+      });
+      items.push({
+        label: 'Re-run · Priority queue',
+        disabled: busyIds.has(item.id),
+        onSelect: () => {
+          void rerun(item, 'priority');
+        },
+      });
+    }
+    if (item.can_delete) {
+      items.push({
+        label: 'Delete record',
+        danger: true,
+        disabled: busyIds.has(item.id),
+        onSelect: () => {
+          void remove(item);
+        },
+      });
+    }
+    return items;
+  }
 </script>
 
-<div class="page">
-  <div class="page-head">
-    <h2>History</h2>
-    <p class="muted small">
-      Finished full-run jobs. Deleting a record leaves output files untouched. Re-run copies the
-      original pipeline snapshot into a new queued item.
-    </p>
-  </div>
+<div class="jobs-tab-content">
+  <section class="work-history">
+    <div class="section-head">
+      <h3>History</h3>
+      <span class="muted small">
+        {terminalItems.length === 0
+          ? 'Completed, failed, and cancelled full runs appear here.'
+          : `${terminalItems.length} finished job${terminalItems.length === 1 ? '' : 's'}`}
+      </span>
+    </div>
 
-  <div class="filters-row">
-    <label class="inline-field">
-      Status
-      <select bind:value={filterStatus}>
-        <option value="all">All</option>
-        <option value="completed">Completed</option>
-        <option value="failed">Failed</option>
-        <option value="cancelled">Cancelled</option>
-      </select>
-    </label>
-    <label class="inline-field grow">
-      Search
-      <input type="search" placeholder="source, output, pipeline…" bind:value={search} />
-    </label>
-  </div>
-  {#if error}<p class="error">{error}</p>{/if}
-  {#if filteredItems.length === 0}
-    <div class="panel"><p class="muted">No finished items match.</p></div>
-  {/if}
-
-  <div class="history-list">
-    {#each filteredItems as item (item.id)}
-      <article class="panel history-card">
-        <div class="history-head">
+    {#if terminalItems.length > 0}
+      <div class="filters-row">
+        <label class="inline-field">
+          Status
+          <select bind:value={filterStatus}>
+            <option value="all">All</option>
+            <option value="completed">Completed</option>
+            <option value="failed">Failed</option>
+            <option value="cancelled">Cancelled</option>
+          </select>
+        </label>
+        <label class="inline-field grow">
+          Search
+          <input type="search" placeholder="source, output, pipeline…" bind:value={search} />
+        </label>
+        {#if filtersActive}
+          <button type="button" class="secondary small" onclick={clearFilters}>Clear</button>
+        {/if}
+        <span class="filter-count muted small">{filteredItems.length} of {terminalItems.length}</span>
+      </div>
+    {/if}
+    {#if error}<p class="error">{error}</p>{/if}
+    {#if filteredItems.length === 0}
+      <div class="empty-state">
+        {#if filtersActive}
+          <strong>No matching history</strong>
+          <p>No finished jobs match the current filters and search.</p>
+          <button type="button" class="secondary small" onclick={clearFilters}>Clear filters</button>
+        {:else}
+          <strong>No finished jobs yet</strong>
+          <p>Full-run jobs appear here once they complete, fail or are cancelled.</p>
           <button
             type="button"
-            class="expand-button"
-            onclick={() => (expandedId = expandedId === item.id ? null : item.id)}
+            class="primary small"
+            onclick={() => navigate({ view: 'work', newJob: true, jobSource: null })}
           >
-            <span class="chevron">{expandedId === item.id ? '▾' : '▸'}</span>
-            <strong>{item.label}</strong>
-            <span class={`badge status-${item.status}`}>{statusLabel(item.status)}</span>
+            New work
           </button>
-          <div class="history-meta">
-            <span>{item.pipeline_snapshot.name}</span>
-            <span>{item.queue ?? '—'}</span>
-            <span>{formatDateTime(item.finished_at ?? item.updated_at)}</span>
-          </div>
-        </div>
-        <div class="history-paths">
-          <span class="truncate"><code>{item.source_relpath}</code></span>
-          <span class="arrow">→</span>
-          <span class="truncate"><code>{item.output_relpath}</code></span>
-        </div>
-        {#if item.error}<p class="error small">{item.error}</p>{/if}
-        <div class="card-actions">
-          {#if item.status === 'completed'}
-            <button type="button" class="secondary small" onclick={() => compare(item)}>
-              Compare with original
-            </button>
-          {/if}
-          {#if item.can_rerun}
-            <button
-              type="button"
-              class="secondary small"
-              disabled={busyIds.has(item.id)}
-              onclick={() => rerun(item, 'normal')}>Re-run (normal)</button
-            >
-            <button
-              type="button"
-              class="secondary small"
-              disabled={busyIds.has(item.id)}
-              onclick={() => rerun(item, 'priority')}>Re-run (priority)</button
-            >
-          {/if}
-          {#if item.can_delete}
-            <button type="button" class="danger small" disabled={busyIds.has(item.id)} onclick={() => remove(item)}>
-              Delete record
-            </button>
-          {/if}
-        </div>
-
-        {#if expandedId === item.id}
-          <div class="history-details">
-            <div class="detail-grid">
-              <div><span class="detail-label">Created</span>{formatDateTime(item.created_at)}</div>
-              <div><span class="detail-label">Started</span>{formatDateTime(item.started_at)}</div>
-              <div><span class="detail-label">Finished</span>{formatDateTime(item.finished_at)}</div>
-              <div><span class="detail-label">Output</span><code>{item.output_relpath}</code></div>
-            </div>
-            {#if item.source_url}
-              <p class="muted small">Source URL: <code>{item.source_url}</code></p>
-            {/if}
-            <h4>Stages</h4>
-            <div class="stage-history">
-              {#each item.stages as stage}
-                <div class="stage-history-row">
-                  <span class={`badge status-${stage.status}`}>{statusLabel(stage.status)}</span>
-                  <strong>{stage.index + 1}. {stage.worker}</strong>
-                  <span>{Math.round(stage.percent)}%</span>
-                  {#if stage.eta_seconds !== null}<span>ETA {formatDuration(stage.eta_seconds)}</span>{/if}
-                  {#if stage.window_restricted}<span class="chip">window restricted</span>{/if}
-                  {#if stage.started_at}<span class="muted small">start {formatDateTime(stage.started_at)}</span>{/if}
-                  {#if stage.finished_at}<span class="muted small">end {formatDateTime(stage.finished_at)}</span>{/if}
-                  {#if stage.worker_job_id}<span class="muted small">worker job {stage.worker_job_id}</span>{/if}
-                  {#if stage.error}<span class="error small">{stage.error}</span>{/if}
-                </div>
-              {/each}
-            </div>
-            <h4>Pipeline snapshot</h4>
-            <pre class="snapshot-json">{JSON.stringify(item.pipeline_snapshot, null, 2)}</pre>
-          </div>
         {/if}
-      </article>
-    {/each}
-  </div>
+      </div>
+    {:else}
+      <div class="history-list">
+        {#each filteredItems as item (item.id)}
+          <WorkRow
+            {item}
+            variant="history"
+            busy={busyIds.has(item.id)}
+            menuItems={historyMenu(item)}
+            onOpen={() => navigate({ itemId: item.id })}
+          />
+        {/each}
+      </div>
+    {/if}
+  </section>
 </div>
+
+<style>
+  .jobs-tab-content {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .work-history {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+
+  .filter-count {
+    margin-left: auto;
+    white-space: nowrap;
+  }
+
+  @media (max-width: 640px) {
+    .filter-count {
+      margin-left: 0;
+    }
+  }
+</style>

@@ -1,17 +1,27 @@
-import { writable } from 'svelte/store';
+import { derived, writable } from 'svelte/store';
+import { navigate, route } from './router';
 import type { AppState, CompareRequest } from './types';
 
 export const appState = writable<AppState | null>(null);
 export const connectionError = writable<string | null>(null);
-export const compareRequest = writable<CompareRequest | null>(null);
-export const activeView = writable<string>('pipelines');
+export const compareRequest = derived(route, ($route) => $route.compare);
+export const pendingPreviewSession = writable<string | null>(null);
 
 export function openCompare(request: CompareRequest): void {
-  compareRequest.set(request);
+  navigate({
+    compare: {
+      left: request.left,
+      right: request.right,
+      leftLabel: request.leftLabel,
+      rightLabel: request.rightLabel,
+      leftOffset: request.leftOffset ?? 0,
+      rightOffset: request.rightOffset ?? 0,
+    },
+  });
 }
 
 export function closeCompare(): void {
-  compareRequest.set(null);
+  navigate({ compare: null }, { replace: true });
 }
 
 export function connectEvents(): () => void {

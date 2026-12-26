@@ -1,15 +1,19 @@
 <script lang="ts">
   import { api } from '../lib/api';
-  import ItemEditor from '../lib/components/ItemEditor.svelte';
-  import QueueItemCard from '../lib/components/QueueItemCard.svelte';
-  import { isTerminal } from '../lib/format';
-  import type { AppState, Item } from '../lib/types';
+  import WorkRow from '../lib/components/WorkRow.svelte';
+  import { basename, formatClock, isTerminal, statusLabel } from '../lib/format';
+  import { navigate } from '../lib/router';
+  import type {
+    ActionMenuItem,
+    AppState,
+    Item,
+    PreviewSession,
+  } from '../lib/types';
 
   export let state: AppState;
 
   let drag: { id: string; queue: string } | null = null;
   let dragOverLane: string | null = null;
-  let editingId: string | null = null;
   let error = '';
   let pendingOrders: Record<'normal' | 'priority', string[] | null> = {
     normal: null,
@@ -28,10 +32,21 @@
   $: normalItems = applyPendingOrder(normalBase, pendingOrders.normal);
   $: syncPendingOrder('priority', priorityBase);
   $: syncPendingOrder('normal', normalBase);
-  $: previewItems = state.items
-    .filter((item) => item.kind === 'preview' && !isTerminal(item.status))
-    .sort((a, b) => a.position - b.position);
-  $: editing = editingId ? (fullItems.find((item) => item.id === editingId) ?? null) : null;
+  $: previewSessionRows = state.preview_sessions
+    .map((session) => {
+      const items = session.candidates
+        .map((candidate) => state.items.find((item) => item.id === candidate.item_id))
+        .filter((item): item is Item => Boolean(item));
+      const clipActive = ['download_pending', 'downloading', 'pending', 'preparing'].includes(
+        session.clip_status,
+      );
+      return {
+        session,
+        items,
+        active: clipActive || items.some((item) => !isTerminal(item.status)),
+      };
+    })
+    .filter((row) => row.active);
 
   function isMovable(item: Item): boolean {
     return item.status === 'queued' || item.status === 'waiting_schedule';
@@ -213,21 +228,106 @@
       error = exc instanceof Error ? exc.message : String(exc);
     }
   }
+
+  function menuItemsFor(item: Item): ActionMenuItem[] {
+    const items: ActionMenuItem[] = [
+      {
+        label: item.can_edit ? 'Edit' : 'Details',
+        onSelect: () => navigate({ itemId: item.id }),
+      },
+    ];
+    if (isMovable(item)) {
+      items.push({
+        label: 'Move up',
+        disabled: !canMoveUp(item),
+        onSelect: () => {
+          void reorderQueued(item, -1);
+        },
+      });
+      items.push({
+        label: 'Move down',
+        disabled: !canMoveDown(item),
+        onSelect: () => {
+          void reorderQueued(item, 1);
+        },
+      });
+      if (item.queue === 'normal') {
+        items.push({
+          label: 'Move to priority',
+          onSelect: () => {
+            void move(item, 'priority');
+          },
+        });
+      } else if (item.queue === 'priority') {
+        items.push({
+          label: 'Move to normal',
+          onSelect: () => {
+            void move(item, 'normal');
+          },
+        });
+      }
+    }
+    if (item.can_cancel) {
+      items.push({
+        label: 'Cancel',
+        danger: true,
+        onSelect: () => {
+          void action(item, 'cancel');
+        },
+      });
+    }
+    return items;
+  }
+
+  function clampPercent(value: number): number {
+    return Math.max(0, Math.min(100, value));
+  }
+
+  function clipBadgeClass(status: PreviewSession['clip_status']): string {
+    if (status === 'ready') return 'status-completed';
+    if (status === 'failed') return 'status-failed';
+    if (status === 'downloading' || status === 'preparing') return 'status-running';
+    return 'status-queued';
+  }
+
+  function clipStatusText(session: PreviewSession): string {
+    if (session.clip_status === 'downloading') {
+      return `downloading ${Math.round(session.download_progress)}%`;
+    }
+    if (session.clip_status === 'download_pending') return 'download queued';
+    if (session.clip_status === 'ready' || session.clip_status === 'failed') {
+      return session.clip_status;
+    }
+    return `${statusLabel(session.clip_status)}…`;
+  }
+
+  function sessionProgressText(row: { session: PreviewSession; items: Item[] }): string {
+    const total = row.session.candidates.length;
+    const done = row.items.filter((item) => item.status === 'completed').length;
+    return `${done}/${total} rendered`;
+  }
+
+  function sessionPercent(row: { session: PreviewSession; items: Item[] }): number {
+    if (
+      row.session.clip_status === 'downloading' ||
+      row.session.clip_status === 'download_pending'
+    ) {
+      return clampPercent(row.session.download_progress);
+    }
+    if (row.items.length === 0) return 0;
+    const average =
+      row.items.reduce((sum, item) => sum + clampPercent(item.percent), 0) / row.items.length;
+    return clampPercent(average);
+  }
 </script>
 
-<div class="page">
-  <div class="page-head">
-    <h2>Queue</h2>
-    <p class="muted small">
-      Drag queued items within a lane to reorder, or drop on the other lane to promote/demote.
-      Preview renders take the top lane and preempt full-run work at the next safe checkpoint.
-    </p>
-  </div>
+<div class="jobs-tab-content">
   {#if error}<p class="error">{error}</p>{/if}
 
   <div class="queue-layout">
     <section
       class="panel lane priority-lane"
+      class:empty-lane={priorityItems.length === 0}
       class:drag-over={dragOverLane === 'priority'}
       role="region"
       aria-label="Priority lane"
@@ -236,26 +336,32 @@
       ondrop={(event) => onLaneDrop(event, 'priority')}
     >
       <div class="lane-head">
-        <h3>Priority</h3>
-        <span class="count">{priorityItems.length}</span>
+        <h3><span class="lane-dot priority-dot"></span>Priority</h3>
+        <span class="count" aria-label={`${priorityItems.length} items`}>{priorityItems.length}</span>
       </div>
+      {#if priorityItems.length > 0}
+        <p class="lane-subtitle">Runs before normal work when a slot frees up.</p>
+      {/if}
       {#if priorityItems.length === 0}
-        <p class="muted small empty-lane">No priority work waiting.</p>
+        <p class="lane-empty">Nothing queued. Promote a job or drag one here.</p>
       {/if}
       {#each priorityItems as item (item.id)}
-        <QueueItemCard
+        <WorkRow
           {item}
-          isNormal={false}
-          onAction={(name) => action(item, name)}
-          onEdit={() => (editingId = item.id)}
-          onMove={(lane) => move(item, lane)}
+          variant="queue"
+          menuItems={menuItemsFor(item)}
+          onOpen={() => navigate({ itemId: item.id })}
+          onAction={(name) => {
+            void action(item, name);
+          }}
           onDragStart={(event) => onDragStart(event, item)}
           onDragEnd={onDragEnd}
-          onDragOver={(event) => drag && event.preventDefault()}
-          onDrop={(event, after) => onItemDrop(event, item, after)}
-          canMoveUp={canMoveUp(item)}
-          canMoveDown={canMoveDown(item)}
-          onReorder={(delta) => reorderQueued(item, delta)}
+          onDragOver={(event) => {
+            if (drag) event.preventDefault();
+          }}
+          onDrop={(event, after) => {
+            void onItemDrop(event, item, after);
+          }}
         />
       {/each}
       {#if drag}
@@ -270,6 +376,7 @@
 
     <section
       class="panel lane normal-lane"
+      class:empty-lane={normalItems.length === 0}
       class:drag-over={dragOverLane === 'normal'}
       role="region"
       aria-label="Normal lane"
@@ -278,26 +385,32 @@
       ondrop={(event) => onLaneDrop(event, 'normal')}
     >
       <div class="lane-head">
-        <h3>Normal</h3>
-        <span class="count">{normalItems.length}</span>
+        <h3><span class="lane-dot normal-dot"></span>Normal</h3>
+        <span class="count" aria-label={`${normalItems.length} items`}>{normalItems.length}</span>
       </div>
+      {#if normalItems.length > 0}
+        <p class="lane-subtitle">Runs in order, respecting time windows.</p>
+      {/if}
       {#if normalItems.length === 0}
-        <p class="muted small empty-lane">No normal work waiting.</p>
+        <p class="lane-empty">Nothing queued. New full runs wait here in order.</p>
       {/if}
       {#each normalItems as item (item.id)}
-        <QueueItemCard
+        <WorkRow
           {item}
-          isNormal={true}
-          onAction={(name) => action(item, name)}
-          onEdit={() => (editingId = item.id)}
-          onMove={(lane) => move(item, lane)}
+          variant="queue"
+          menuItems={menuItemsFor(item)}
+          onOpen={() => navigate({ itemId: item.id })}
+          onAction={(name) => {
+            void action(item, name);
+          }}
           onDragStart={(event) => onDragStart(event, item)}
           onDragEnd={onDragEnd}
-          onDragOver={(event) => drag && event.preventDefault()}
-          onDrop={(event, after) => onItemDrop(event, item, after)}
-          canMoveUp={canMoveUp(item)}
-          canMoveDown={canMoveDown(item)}
-          onReorder={(delta) => reorderQueued(item, delta)}
+          onDragOver={(event) => {
+            if (drag) event.preventDefault();
+          }}
+          onDrop={(event, after) => {
+            void onItemDrop(event, item, after);
+          }}
         />
       {/each}
       {#if drag}
@@ -310,31 +423,176 @@
       {/if}
     </section>
 
-    <section class="panel lane preview-lane">
+    <section class="panel lane preview-lane" class:empty-lane={previewSessionRows.length === 0}>
       <div class="lane-head">
-        <h3>Preview renders</h3>
-        <span class="count">{previewItems.length}</span>
+        <h3><span class="lane-dot preview-dot"></span>Preview renders</h3>
+        <span class="count" aria-label={`${previewSessionRows.length} active sessions`}>
+          {previewSessionRows.length}
+        </span>
       </div>
-      <p class="muted small">FIFO. Bypass time windows and preempt full-run jobs.</p>
-      {#if previewItems.length === 0}
-        <p class="muted small empty-lane">No preview renders queued.</p>
+      {#if previewSessionRows.length > 0}
+        <p class="lane-subtitle">FIFO. Bypasses time windows and preempts full-run jobs.</p>
       {/if}
-      {#each previewItems as item (item.id)}
-        <QueueItemCard
-          {item}
-          showQueue={false}
-          onAction={(name) => action(item, name)}
-        />
+      {#if previewSessionRows.length === 0}
+        <p class="lane-empty">No preview renders active.</p>
+      {/if}
+      {#each previewSessionRows as row (row.session.id)}
+        <button
+          type="button"
+          class="preview-session-card"
+          data-session-id={row.session.id}
+          onclick={() =>
+            navigate({
+              view: 'media',
+              mediaTab: 'review',
+              previewSession: row.session.id,
+              compare: null,
+              itemId: null,
+            })}
+        >
+          <span class="session-card-head">
+            <strong class="session-title truncate">{basename(row.session.source_relpath)}</strong>
+            <span class={`badge ${clipBadgeClass(row.session.clip_status)}`}>
+              {clipStatusText(row.session)}
+            </span>
+          </span>
+          <span class="session-card-progress">
+            <span class="muted small">{sessionProgressText(row)}</span>
+            <span class="session-percent">{Math.round(sessionPercent(row))}%</span>
+          </span>
+          <span class="progress-track">
+            <span
+              class="progress-fill"
+              style={`width: ${sessionPercent(row)}%`}
+            ></span>
+          </span>
+          <span class="session-card-meta">
+            clip @ {formatClock(row.session.timestamp)} · {row.session.duration}s · {row.session.candidates.length} candidate{row.session.candidates.length === 1 ? '' : 's'}
+          </span>
+        </button>
       {/each}
     </section>
   </div>
-
-  {#if editing && editing.can_edit}
-    <ItemEditor
-      item={editing}
-      {state}
-      onClose={() => (editingId = null)}
-      onSaved={() => (editingId = null)}
-    />
-  {/if}
 </div>
+
+<style>
+  .jobs-tab-content {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .lane.empty-lane {
+    min-height: 0;
+    padding: 0.7rem 0.85rem;
+    gap: 0.35rem;
+  }
+
+  .lane.empty-lane .lane-empty {
+    padding: 0;
+    font-size: 0.77rem;
+  }
+
+  .lane-head h3 {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .lane-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .priority-dot {
+    background: var(--warning);
+  }
+
+  .normal-dot {
+    background: var(--accent);
+  }
+
+  .preview-dot {
+    background: #a78bfa;
+  }
+
+  .lane-subtitle {
+    margin: -0.35rem 0 0.15rem;
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    line-height: 1.4;
+  }
+
+  .lane-empty {
+    margin: 0;
+    padding: 0.55rem 0.1rem;
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    line-height: 1.45;
+  }
+
+  .preview-session-card {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 0.35rem;
+    width: 100%;
+    min-height: 0;
+    padding: 0.55rem 0.65rem;
+    text-align: left;
+    color: var(--text);
+    background: #11161d;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-sm);
+  }
+
+  .preview-session-card:hover:not(:disabled) {
+    background: #141b24;
+    border-color: rgba(167, 139, 250, 0.5);
+  }
+
+  .session-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .session-title {
+    min-width: 0;
+    font-size: 0.86rem;
+    font-weight: 600;
+  }
+
+  .session-card-progress {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .session-percent {
+    color: var(--text-muted);
+    font-size: 0.74rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .preview-session-card .progress-track,
+  .preview-session-card .progress-fill {
+    display: block;
+  }
+
+  .session-card-meta {
+    color: var(--text-muted);
+    font-size: 0.74rem;
+    line-height: 1.35;
+  }
+</style>

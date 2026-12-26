@@ -150,40 +150,73 @@ async def test_restricted_stage_waits_for_window_pauses_and_resumes(env: Harness
     await env.wait_status(item_id, "completed")
 
 
-async def test_priority_bypass_and_unrestricted_stages_run_outside_window(env: Harness):
+async def test_priority_and_preview_bypass_schedule_while_normal_restricts_all_stages(
+    env: Harness,
+):
     await env.update_settings(
         schedule_enabled=True,
         timezone="UTC",
-        weekly_windows=[{"days": [2], "start": "13:00", "end": "14:00"}],  # Tuesday, now is Monday
+        weekly_windows=[{"days": [0], "start": "13:00", "end": "14:00"}],  # Monday, now Monday noon
     )
-    restricted = await env.create_pipeline("Restricted", [{"worker": "realviformer", "options": {}}])
-    unrestricted = await env.create_pipeline(
-        "Subs", [{"worker": "subtitleconverter", "options": {}}]
+    real = await env.create_pipeline("Real", [{"worker": "realviformer", "options": {}}])
+    subs = await env.create_pipeline("Subs", [{"worker": "subtitleconverter", "options": {}}])
+    multi = await env.create_pipeline(
+        "Multi",
+        [
+            {"worker": "subtitleconverter", "options": {}},
+            {"worker": "realviformer", "options": {}},
+        ],
     )
-    env.make_file("a.mkv")
-    env.make_file("b.mkv")
-    env.make_file("c.mkv")
+    for name in ("subs.mkv", "real.mkv", "prio-subs.mkv", "prio-real.mkv", "multi.mkv"):
+        env.make_file(name)
 
-    # Unrestricted subtitle-converter stage runs immediately outside windows.
-    subs_item = await env.add_local("c.mkv", unrestricted["id"])
-    subs_job = await active_job_for_item(env, "subtitleconverter", subs_item)
-    env.workers["subtitleconverter"].complete_job(subs_job)
-    await env.wait_status(subs_item["id"], "completed")
-
-    # Normal restricted item waits.
-    normal = await env.add_local("a.mkv", restricted["id"], queue="normal")
-    await env.wait_item(normal["id"], lambda i: i["status"] == "waiting_schedule")
-
-    # Priority restricted item waits too by default.
-    priority = await env.add_local("b.mkv", restricted["id"], queue="priority")
-    await env.wait_item(priority["id"], lambda i: i["status"] == "waiting_schedule")
+    # Normal queue: every stage waits, including subtitle-converter.
+    normal_subs = await env.add_local("subs.mkv", subs["id"], queue="normal")
+    await env.wait_item(normal_subs["id"], lambda i: i["status"] == "waiting_schedule")
+    normal_real = await env.add_local("real.mkv", real["id"], queue="normal")
+    await env.wait_item(normal_real["id"], lambda i: i["status"] == "waiting_schedule")
+    multi_item = await env.add_local("multi.mkv", multi["id"], queue="normal")
+    await env.wait_item(multi_item["id"], lambda i: i["status"] == "waiting_schedule")
+    assert env.workers["subtitleconverter"].active_job_id() is None
     assert env.workers["realviformer"].active_job_id() is None
 
-    # Enabling the bypass lets the priority item run outside the window.
-    await env.update_settings(priority_bypass_windows=True)
-    job_id = await active_job_for_item(env, "realviformer", priority)
-    await env.wait_status(priority["id"], "running")
-    assert (await env.item(normal["id"]))["status"] == "waiting_schedule"
-    env.workers["realviformer"].complete_job(job_id)
-    await env.wait_status(priority["id"], "completed")
-    assert (await env.item(normal["id"]))["status"] == "waiting_schedule"
+    # Priority queue ignores windows for every stage.
+    priority_subs = await env.add_local("prio-subs.mkv", subs["id"], queue="priority")
+    subs_job = await active_job_for_item(env, "subtitleconverter", priority_subs)
+    env.workers["subtitleconverter"].complete_job(subs_job)
+    await env.wait_status(priority_subs["id"], "completed")
+    priority_real = await env.add_local("prio-real.mkv", real["id"], queue="priority")
+    real_job = await active_job_for_item(env, "realviformer", priority_real)
+    env.workers["realviformer"].complete_job(real_job)
+    await env.wait_status(priority_real["id"], "completed")
+    assert (await env.item(normal_subs["id"]))["status"] == "waiting_schedule"
+
+    # Moving a waiting normal item to priority makes it run immediately.
+    moved = await env.client.post(
+        f"/api/items/{normal_subs['id']}/move", json={"queue": "priority"}
+    )
+    assert moved.status_code == 200, moved.text
+    moved_job = await active_job_for_item(env, "subtitleconverter", normal_subs)
+    env.workers["subtitleconverter"].complete_job(moved_job)
+    await env.wait_status(normal_subs["id"], "completed")
+
+    # Window opens: the earlier waiting normal item runs first, then the multi-stage item.
+    env.clock.set_datetime(utc(2026, 1, 5, 13, 0))
+    normal_real_job = await active_job_for_item(env, "realviformer", normal_real)
+    env.workers["realviformer"].complete_job(normal_real_job)
+    await env.wait_status(normal_real["id"], "completed")
+    stage0_job = await active_job_for_item(env, "subtitleconverter", multi_item)
+    env.clock.set_datetime(utc(2026, 1, 5, 14, 0))
+    env.workers["subtitleconverter"].complete_job(stage0_job)
+    waiting_next = await env.wait_item(
+        multi_item["id"],
+        lambda i: i["status"] == "waiting_schedule" and i["stage_index"] == 1,
+    )
+    assert waiting_next["wait_reason"] == "outside time window"
+    assert env.workers["realviformer"].active_job_id() is None
+
+    # Next Monday's window: every normal stage resumes, then completes.
+    env.clock.set_datetime(utc(2026, 1, 12, 13, 0))
+    next_job = await active_job_for_item(env, "realviformer", multi_item)
+    env.workers["realviformer"].complete_job(next_job)
+    await env.wait_status(multi_item["id"], "completed")

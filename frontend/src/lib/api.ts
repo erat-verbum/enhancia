@@ -9,7 +9,7 @@ import type {
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
-  if (init.body !== undefined) {
+  if (typeof init.body === 'string') {
     headers['Content-Type'] = 'application/json';
   }
   const response = await fetch(path, { ...init, headers });
@@ -37,7 +37,6 @@ function json(method: string, body: unknown): RequestInit {
 export function cleanStages(stages: StageSpec[]): StageSpec[] {
   return stages.map((stage) => ({
     worker: stage.worker,
-    window_restricted: stage.window_restricted,
     options: Object.fromEntries(
       Object.entries(stage.options).filter(([, value]) => value !== undefined && value !== null),
     ),
@@ -47,6 +46,10 @@ export function cleanStages(stages: StageSpec[]): StageSpec[] {
 export const api = {
   library: (path = '') =>
     request<LibraryListing>(`/api/library?path=${encodeURIComponent(path)}`),
+  renameLibraryFile: (path: string, name: string) =>
+    request<{ relpath: string }>('/api/library/file', json('PATCH', { path, name })),
+  deleteLibraryFile: (path: string) =>
+    request<void>(`/api/library/file?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
 
   createPipeline: (name: string, stages: StageSpec[]) =>
     request<Pipeline>('/api/pipelines', json('POST', { name, stages: cleanStages(stages) })),
@@ -57,8 +60,39 @@ export const api = {
   },
   deletePipeline: (id: string) => request<void>(`/api/pipelines/${id}`, { method: 'DELETE' }),
 
-  createItem: (source: Record<string, string>, pipeline_id: string, queue: string, output_name?: string) =>
-    request('/api/items', json('POST', { source, pipeline_id, queue, output_name: output_name || null })),
+  createItem: (
+    source: Record<string, string>,
+    pipeline_id: string,
+    queue: string,
+    output_name?: string,
+    source_name?: string,
+  ) =>
+    request(
+      '/api/items',
+      json('POST', {
+        source,
+        pipeline_id,
+        queue,
+        output_name: output_name || null,
+        source_name: source_name || null,
+      }),
+    ),
+  uploadItem: (
+    file: File,
+    pipeline_id: string,
+    queue: string,
+    output_name?: string,
+    source_name?: string,
+  ) => {
+    const params = new URLSearchParams({ filename: file.name, pipeline_id, queue });
+    if (output_name) params.set('output_name', output_name);
+    if (source_name) params.set('source_name', source_name);
+    return request('/api/items/upload?' + params.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+  },
   patchItem: (
     id: string,
     payload: { pipeline_id?: string | null; stages?: StageSpec[]; output_name?: string },
@@ -79,8 +113,20 @@ export const api = {
 
   saveSettings: (settings: Settings) => request<Settings>('/api/settings', json('PUT', settings)),
 
+  uploadLibraryFile: (file: File, source_name?: string) => {
+    const params = new URLSearchParams({ filename: file.name });
+    if (source_name) params.set('source_name', source_name);
+    return request<{ relpath: string }>('/api/library/uploads?' + params.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+  },
+
   createPreviewSession: (payload: {
-    source_relpath: string;
+    source_relpath?: string;
+    source_url?: string;
+    source_name?: string;
     timestamp: number;
     duration: number;
     candidates: CandidateInput[];
@@ -89,6 +135,9 @@ export const api = {
     request(`/api/previews/sessions/${sessionId}/candidates`, json('POST', candidate)),
   deletePreviewSession: (sessionId: string) =>
     request<void>(`/api/previews/sessions/${sessionId}`, { method: 'DELETE' }),
+
+  createSourceProxy: (path: string, timestamp: number, duration: number) =>
+    request<ProxyInfo>('/api/source-proxy', json('POST', { path, timestamp, duration })),
 
   createProxy: (payload: {
     left: string;

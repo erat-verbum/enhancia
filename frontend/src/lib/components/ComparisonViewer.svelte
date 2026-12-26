@@ -1,7 +1,9 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
   import { api } from '../api';
+  import type { CompareOption } from '../compare';
   import { formatClock } from '../format';
+  import Icon from './Icon.svelte';
   import type { ProxyInfo } from '../types';
 
   export let left: string;
@@ -10,6 +12,7 @@
   export let rightLabel: string;
   export let leftOffset = 0;
   export let rightOffset = 0;
+  export let choices: CompareOption[] = [];
   export let onclose: () => void;
 
   let videoEl: HTMLVideoElement;
@@ -25,6 +28,9 @@
   let fps = 25;
   let audioMode: 'original' | 'output' | 'muted' = 'original';
   let playing = false;
+  let videoSeeking = false;
+  let hasDrawnFrame = false;
+  let loopPlayback = false;
   let timelineValue = 0;
   let scrubbing = false;
   let divider = 0.5;
@@ -41,15 +47,109 @@
   let dragMode: 'divider' | 'pan' | null = null;
   let lastPanX = 0;
   let lastPanY = 0;
+  let selectedLeftKey = '';
+  let selectedRightKey = '';
+  let choicesReady = false;
 
   const WINDOW_SECONDS = 30;
+
+  $: if (!choicesReady && choices.length > 0) {
+    selectedLeftKey = findChoiceKey(left, leftOffset) ?? '';
+    selectedRightKey = findChoiceKey(right, rightOffset) ?? '';
+    choicesReady = true;
+  }
+
+  function findChoiceKey(relpath: string, offset: number): string | null {
+    const match = choices.find(
+      (choice) => choice.relpath === relpath && Math.abs(choice.offset - offset) < 0.001,
+    );
+    return match?.key ?? null;
+  }
+
+  function currentChoice(
+    key: string, relpath: string, label: string, offset: number,
+  ): CompareOption {
+    return choices.find((choice) => choice.key === key) ?? { key, relpath, label, offset };
+  }
+
+  function reloadComparisonPreservingView() {
+    const wasPlaying = Boolean(videoEl && !videoEl.paused && !videoEl.ended);
+    const keepTime = scrubbing ? timelineValue : currentAbsolute();
+    scrubbing = false;
+    void loadProxy(Math.max(0, keepTime), wasPlaying, true);
+  }
+
+  function chooseSide(side: 'left' | 'right', key: string) {
+    const choice = choices.find((entry) => entry.key === key);
+    if (!choice) return;
+    const oldLeft = currentChoice(selectedLeftKey, left, leftLabel, leftOffset);
+    const oldRight = currentChoice(selectedRightKey, right, rightLabel, rightOffset);
+    if (side === 'left') {
+      if (key === selectedLeftKey) return;
+      if (key === selectedRightKey) {
+        left = choice.relpath;
+        leftLabel = choice.label;
+        leftOffset = choice.offset;
+        selectedLeftKey = choice.key;
+        right = oldLeft.relpath;
+        rightLabel = oldLeft.label;
+        rightOffset = oldLeft.offset;
+        selectedRightKey = oldLeft.key;
+      } else {
+        left = choice.relpath;
+        leftLabel = choice.label;
+        leftOffset = choice.offset;
+        selectedLeftKey = choice.key;
+        right = oldRight.relpath;
+        rightLabel = oldRight.label;
+        rightOffset = oldRight.offset;
+        selectedRightKey = oldRight.key;
+      }
+    } else {
+      if (key === selectedRightKey) return;
+      if (key === selectedLeftKey) {
+        right = choice.relpath;
+        rightLabel = choice.label;
+        rightOffset = choice.offset;
+        selectedRightKey = choice.key;
+        left = oldRight.relpath;
+        leftLabel = oldRight.label;
+        leftOffset = oldRight.offset;
+        selectedLeftKey = oldRight.key;
+      } else {
+        right = choice.relpath;
+        rightLabel = choice.label;
+        rightOffset = choice.offset;
+        selectedRightKey = choice.key;
+        left = oldLeft.relpath;
+        leftLabel = oldLeft.label;
+        leftOffset = oldLeft.offset;
+        selectedLeftKey = oldLeft.key;
+      }
+    }
+    reloadComparisonPreservingView();
+  }
+
+  function swapSides() {
+    const oldLeft = currentChoice(selectedLeftKey, left, leftLabel, leftOffset);
+    const oldRight = currentChoice(selectedRightKey, right, rightLabel, rightOffset);
+    left = oldRight.relpath;
+    leftLabel = oldRight.label;
+    leftOffset = oldRight.offset;
+    selectedLeftKey = oldRight.key;
+    right = oldLeft.relpath;
+    rightLabel = oldLeft.label;
+    rightOffset = oldLeft.offset;
+    selectedRightKey = oldLeft.key;
+    reloadComparisonPreservingView();
+  }
 
   function currentAbsolute(): number {
     if (!videoEl || !Number.isFinite(videoEl.currentTime)) return windowStart;
     return windowStart + videoEl.currentTime;
   }
 
-  async function loadProxy(start: number, autoplay = false) {
+  async function loadProxy(start: number, autoplay = false, allowFallback = false) {
     const token = ++loadToken;
     loading = true;
     error = '';
@@ -80,6 +180,10 @@
       videoEl.load();
     } catch (exc) {
       if (destroyed || token !== loadToken) return;
+      if (allowFallback && start > 0) {
+        void loadProxy(0, autoplay, false);
+        return;
+      }
       loading = false;
       error = exc instanceof Error ? exc.message : String(exc);
     }
@@ -97,11 +201,26 @@
     }
     if (pendingAutoplay) {
       pendingAutoplay = false;
-      void videoEl.play().catch(() => {
-        playing = false;
-      });
+      void resumePlayback();
     } else {
       playing = false;
+    }
+  }
+
+  async function resumePlayback() {
+    if (!videoEl) return;
+    try {
+      await videoEl.play();
+    } catch {
+      const wasMuted = videoEl.muted;
+      try {
+        videoEl.muted = true;
+        await videoEl.play();
+        videoEl.muted = wasMuted;
+      } catch {
+        videoEl.muted = wasMuted;
+        playing = false;
+      }
     }
   }
 
@@ -120,8 +239,12 @@
 
   function togglePlay() {
     if (!videoEl || loading) return;
-    if (videoEl.paused) void playVideo();
-    else pauseVideo();
+    if (videoEl.paused) {
+      if (videoEl.ended) videoEl.currentTime = 0;
+      void playVideo();
+    } else {
+      pauseVideo();
+    }
   }
 
   function seekTo(target: number) {
@@ -161,6 +284,15 @@
     const nextStart = windowStart + (proxy.window_duration || 0);
     if (sourceDuration > 0 && nextStart < sourceDuration - 0.05) {
       void loadProxy(nextStart, true);
+      return;
+    }
+    if (loopPlayback) {
+      if (windowStart > 0.001) {
+        void loadProxy(0, true);
+      } else {
+        videoEl.currentTime = 0;
+        void playVideo();
+      }
     }
   }
 
@@ -224,10 +356,22 @@
     const ctx = canvasEl.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const ready =
+      videoEl &&
+      videoEl.readyState >= 2 &&
+      videoEl.videoWidth > 0 &&
+      proxy &&
+      !loading &&
+      !videoSeeking;
+    if (!ready) {
+      if (!hasDrawnFrame) {
+        ctx.fillStyle = '#0b0d10';
+        ctx.fillRect(0, 0, cw, ch);
+      }
+      return;
+    }
     ctx.fillStyle = '#0b0d10';
     ctx.fillRect(0, 0, cw, ch);
-
-    const ready = videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && proxy;
     if (ready) {
       const vw = videoEl.videoWidth;
       const vh = videoEl.videoHeight;
@@ -288,7 +432,7 @@
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('↔', divX, handleY + 1);
-
+      hasDrawnFrame = true;
     }
 
     if (!scrubbing && videoEl && !loading) {
@@ -341,7 +485,7 @@
   }
 
   function onWheel(event: WheelEvent) {
-    if (!event.ctrlKey && !event.metaKey) return;
+    if (!panMode && !event.ctrlKey && !event.metaKey) return;
     event.preventDefault();
     zoom = Math.max(1, Math.min(5, zoom - event.deltaY * 0.002));
   }
@@ -367,6 +511,9 @@
     } else if (event.key === 'ArrowRight') {
       event.preventDefault();
       stepFrame(1);
+    } else if (event.key === 'l' || event.key === 'L') {
+      event.preventDefault();
+      loopPlayback = !loopPlayback;
     }
   }
 
@@ -397,17 +544,66 @@
 <div class="modal-backdrop compare-backdrop" role="presentation">
   <div class="compare-modal" bind:this={containerEl} tabindex="-1">
     <header class="compare-head">
-      <div>
+      <div class="compare-title">
         <h2>Compare</h2>
-        <p class="muted small">{leftLabel} ↔ {rightLabel}</p>
       </div>
-      <button type="button" class="icon-button" title="Close compare viewer" onclick={onclose}>✕</button>
+      <div class="compare-choices">
+        <label class="field compare-choice">
+          <span class="option-label">Left</span>
+          <select
+            value={selectedLeftKey}
+            onchange={(event) => chooseSide('left', event.currentTarget.value)}
+            disabled={loading || choices.length === 0}
+          >
+            {#if !choices.some((choice) => choice.key === selectedLeftKey)}
+              <option value={selectedLeftKey}>{leftLabel}</option>
+            {/if}
+            {#each choices as choice (choice.key)}
+              <option value={choice.key}>{choice.label}</option>
+            {/each}
+          </select>
+        </label>
+        <button
+          type="button"
+          class="secondary small compare-swap"
+          title="Swap left and right"
+          onclick={swapSides}
+          disabled={loading || choices.length < 2}
+        >
+          ⇄
+        </button>
+        <label class="field compare-choice">
+          <span class="option-label">Right</span>
+          <select
+            value={selectedRightKey}
+            onchange={(event) => chooseSide('right', event.currentTarget.value)}
+            disabled={loading || choices.length === 0}
+          >
+            {#if !choices.some((choice) => choice.key === selectedRightKey)}
+              <option value={selectedRightKey}>{rightLabel}</option>
+            {/if}
+            {#each choices as choice (choice.key)}
+              <option value={choice.key}>{choice.label}</option>
+            {/each}
+          </select>
+        </label>
+      </div>
+      <button
+        type="button"
+        class="icon-button"
+        aria-label="Close compare viewer"
+        title="Close compare viewer"
+        onclick={onclose}
+      >
+        <Icon name="close" size={16} />
+      </button>
     </header>
 
     <div class="compare-stage">
       <canvas
         class:pan-mode={panMode}
         bind:this={canvasEl}
+        data-divider={divider.toFixed(3)}
         onpointerdown={pointerDown}
         onpointermove={pointerMove}
         onpointerup={pointerUp}
@@ -419,6 +615,9 @@
         class="compare-video"
         bind:this={videoEl}
         onloadedmetadata={onLoadedMetadata}
+        onseeking={() => (videoSeeking = true)}
+        onseeked={() => (videoSeeking = false)}
+        onloadeddata={() => (videoSeeking = false)}
         onplay={() => (playing = true)}
         onpause={() => (playing = false)}
         onended={handleEnded}
@@ -474,6 +673,17 @@
           <button type="button" class="secondary" onclick={() => stepFrame(1)} disabled={loading} title="Next frame (→)">
             Frame ⏵
           </button>
+          <button
+            type="button"
+            class="secondary small"
+            class:active-tool={loopPlayback}
+            aria-pressed={loopPlayback}
+            disabled={loading}
+            title="Loop the current comparison clip (L)"
+            onclick={() => (loopPlayback = !loopPlayback)}
+          >
+            🔁 Loop
+          </button>
         </div>
         <div class="control-group">
           <label class="inline-field small">
@@ -509,11 +719,15 @@
           <button type="button" class="secondary small" onclick={toggleFullscreen}>⛶ Fullscreen</button>
         </div>
       </div>
-      <p class="muted small compare-hint">
-        Drag on the image to move the divider, or toggle Pan to drag/pan (works on touch). Alt-drag
-        (or right-drag) also pans when zoomed. Ctrl+wheel zooms. Space plays/pauses and ←/→ steps
-        frames. Seeking outside the current 30-second window prepares a new clip.
-      </p>
+      <details class="compare-help">
+        <summary>Controls &amp; shortcuts</summary>
+        <p class="compare-hint">
+          Drag on the image to move the divider, or toggle Pan to drag/pan (works on touch).
+          Alt-drag (or right-drag) also pans when zoomed. Ctrl+wheel zooms, or plain wheel zooms
+          while Pan mode is enabled. Space plays/pauses, ←/→ steps frames, and L toggles looping.
+          Seeking outside the current 30-second window prepares a new clip.
+        </p>
+      </details>
     </div>
   </div>
 </div>
