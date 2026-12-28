@@ -655,3 +655,314 @@ async def test_proxy_ignores_subtitle_tail_beyond_video_duration(env: Harness, t
     )
     assert source.status_code == 200, source.text
     assert 0.9 <= source.json()["source_duration"] <= 1.1
+
+
+# ------------------------------------------------------------ color management
+
+
+def _make_colored_video(
+    path,
+    colors,
+    *,
+    tagged=None,
+    width=64,
+    height=48,
+    fps=10,
+    seconds=0.4,
+):
+    import subprocess
+
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    for red, green, blue in colors:
+        command += [
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x{red:02x}{green:02x}{blue:02x}:s={width}x{height}:r={fps}:d={seconds}",
+        ]
+    parts = [f"[{i}:v]format=rgb24[c{i}]" for i in range(len(colors))]
+    labels = "".join(f"[c{i}]" for i in range(len(colors)))
+    parts.append(f"{labels}concat=n={len(colors)}:v=1:a=0[cat]")
+    if tagged is None:
+        parts.append("[cat]format=yuv420p[v]")
+    else:
+        space, transfer, primaries, color_range = tagged
+        # setparams tags the frames; libx264 propagates those tags to the stream.
+        # This avoids ffmpeg-version-specific encoder option names (e.g. bt470bg).
+        parts.append(
+            "[cat]colorspace=ispace=gbr:irange=pc:iprimaries=bt709:itrc=bt709:"
+            f"space={space}:range={color_range}:primaries={primaries}:trc={transfer}:"
+            f"format=yuv420p,setparams=range={color_range}:colorspace={space}:"
+            f"color_primaries={primaries}:color_trc={transfer}[v]"
+        )
+    command += [
+        "-filter_complex",
+        ";".join(parts),
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(path),
+    ]
+    subprocess.run(command, check=True)
+
+
+def _probe_color_tags(path):
+    import json
+    import subprocess
+
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,color_space,color_transfer,color_primaries,color_range",
+            "-of",
+            "json",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(result.stdout)["streams"][0]
+
+
+def _assert_bt709_limited(path):
+    tags = _probe_color_tags(path)
+    assert tags.get("color_space") == "bt709"
+    assert tags.get("color_transfer") == "bt709"
+    assert tags.get("color_primaries") == "bt709"
+    assert tags.get("color_range") == "tv"
+
+
+def _sample_managed_rgb(
+    path,
+    timestamp,
+    *,
+    x,
+    y,
+    source_props=("bt709", "tv", "bt709", "bt709"),
+):
+    """Decode one frame to RGB using explicit input color metadata (no auto-guessing)."""
+    import subprocess
+
+    space, color_range, primaries, transfer = source_props
+    vf = (
+        f"colorspace=ispace={space}:irange={color_range}:iprimaries={primaries}:"
+        f"itrc={transfer}:space=gbr:range=pc:primaries=bt709:trc=bt709,"
+        f"format=rgb24,crop=16:16:{x - 8}:{y - 8},scale=1:1:flags=area"
+    )
+    raw = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{timestamp:.3f}",
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-vf",
+            vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ]
+    )
+    return tuple(raw[:3])
+
+
+def _sample_yuv(path, timestamp, *, x, y):
+    import subprocess
+
+    raw = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{timestamp:.3f}",
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"crop=2:2:{x - 1}:{y - 1}",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-",
+        ]
+    )
+    return (sum(raw[:4]) / 4, float(raw[4]), float(raw[5]))
+
+
+def _assert_rgb_close(actual, expected, tolerance):
+    assert all(abs(a - e) <= tolerance for a, e in zip(actual, expected)), (
+        actual,
+        expected,
+    )
+
+
+async def test_source_proxy_converts_bt470bg_to_bt709_with_accurate_colors(env: Harness):
+    colors = [(180, 50, 50), (50, 140, 80), (70, 90, 180)]
+    source = env.library / "pal.mkv"
+    _make_colored_video(
+        source,
+        colors,
+        tagged=("bt470bg", "bt470bg", "bt470bg", "tv"),
+    )
+    source_tags = _probe_color_tags(source)
+    assert source_tags["color_space"] == "bt470bg"
+    assert source_tags["color_primaries"] == "bt470bg"
+    assert source_tags["color_transfer"] == "bt470bg"
+
+    response = await env.client.post(
+        "/api/source-proxy",
+        json={"path": "pal.mkv", "timestamp": 0, "duration": 1.2},
+    )
+    assert response.status_code == 200, response.text
+    proxy_file = env.state_dir / "proxy_cache" / f"{response.json()['id']}.mp4"
+    _assert_bt709_limited(proxy_file)
+
+    for index, color in enumerate(colors):
+        actual = _sample_managed_rgb(
+            proxy_file,
+            index * 0.4 + 0.2,
+            x=640,
+            y=360,
+        )
+        _assert_rgb_close(actual, color, tolerance=16)
+
+
+async def test_compare_proxy_converts_both_sides_independently_and_order_invariant(
+    env: Harness,
+):
+    bt470bg_colors = [(180, 50, 50), (50, 140, 80)]
+    bt709_colors = [(70, 90, 180), (180, 180, 180)]
+    _make_colored_video(
+        env.library / "pal.mkv",
+        bt470bg_colors,
+        tagged=("bt470bg", "bt470bg", "bt470bg", "tv"),
+    )
+    _make_colored_video(
+        env.library / "rec709.mkv",
+        bt709_colors,
+        tagged=("bt709", "bt709", "bt709", "tv"),
+    )
+
+    async def render(left, right):
+        response = await env.client.post(
+            "/api/proxies",
+            json={
+                "left": left,
+                "right": right,
+                "timestamp": 0,
+                "duration": 0.8,
+                "audio": "none",
+            },
+        )
+        assert response.status_code == 200, response.text
+        path = env.state_dir / "proxy_cache" / f"{response.json()['id']}.mp4"
+        _assert_bt709_limited(path)
+        return path
+
+    forward = await render("pal.mkv", "rec709.mkv")
+    swapped = await render("rec709.mkv", "pal.mkv")
+    for index in range(2):
+        timestamp = index * 0.4 + 0.2
+        forward_left = _sample_managed_rgb(forward, timestamp, x=32, y=24)
+        forward_right = _sample_managed_rgb(forward, timestamp, x=96, y=24)
+        swapped_left = _sample_managed_rgb(swapped, timestamp, x=32, y=24)
+        swapped_right = _sample_managed_rgb(swapped, timestamp, x=96, y=24)
+        _assert_rgb_close(forward_left, bt470bg_colors[index], tolerance=16)
+        _assert_rgb_close(swapped_right, bt470bg_colors[index], tolerance=16)
+        _assert_rgb_close(forward_right, bt709_colors[index], tolerance=10)
+        _assert_rgb_close(swapped_left, bt709_colors[index], tolerance=10)
+        _assert_rgb_close(forward_left, swapped_right, tolerance=6)
+        _assert_rgb_close(forward_right, swapped_left, tolerance=6)
+
+
+async def test_untagged_source_proxy_and_compare_proxy_do_not_invent_color_conversion(
+    env: Harness,
+):
+    source = env.library / "untagged.mkv"
+    _make_colored_video(source, [(51, 102, 153)])
+    source_tags = _probe_color_tags(source)
+    assert source_tags.get("color_space") in (None, "unknown")
+    assert source_tags.get("color_primaries") in (None, "unknown")
+    assert source_tags.get("color_transfer") in (None, "unknown")
+    source_yuv = _sample_yuv(source, 0.2, x=32, y=24)
+
+    response = await env.client.post(
+        "/api/source-proxy",
+        json={"path": "untagged.mkv", "timestamp": 0, "duration": 0.4},
+    )
+    assert response.status_code == 200, response.text
+    proxy_file = env.state_dir / "proxy_cache" / f"{response.json()['id']}.mp4"
+    _assert_bt709_limited(proxy_file)
+    proxy_yuv = _sample_yuv(proxy_file, 0.2, x=640, y=360)
+    assert all(abs(a - b) <= 3 for a, b in zip(proxy_yuv, source_yuv)), (
+        proxy_yuv,
+        source_yuv,
+    )
+
+    compare = await env.client.post(
+        "/api/proxies",
+        json={
+            "left": "untagged.mkv",
+            "right": "untagged.mkv",
+            "timestamp": 0,
+            "duration": 0.4,
+            "audio": "none",
+        },
+    )
+    assert compare.status_code == 200, compare.text
+    compare_file = env.state_dir / "proxy_cache" / f"{compare.json()['id']}.mp4"
+    _assert_bt709_limited(compare_file)
+    for x in (32, 96):
+        side_yuv = _sample_yuv(compare_file, 0.2, x=x, y=24)
+        assert all(abs(a - b) <= 3 for a, b in zip(side_yuv, source_yuv)), (
+            side_yuv,
+            source_yuv,
+        )
+
+
+async def test_source_proxy_preserves_explicit_bt709_limited_source(env: Harness):
+    colors = [(180, 50, 50), (50, 140, 80), (70, 90, 180)]
+    source = env.library / "rec709.mkv"
+    _make_colored_video(source, colors, tagged=("bt709", "bt709", "bt709", "tv"))
+    source_tags = _probe_color_tags(source)
+    assert source_tags["color_space"] == "bt709"
+    assert source_tags["color_primaries"] == "bt709"
+    assert source_tags["color_transfer"] == "bt709"
+    assert source_tags["color_range"] == "tv"
+
+    response = await env.client.post(
+        "/api/source-proxy",
+        json={"path": "rec709.mkv", "timestamp": 0, "duration": 1.2},
+    )
+    assert response.status_code == 200, response.text
+    proxy_file = env.state_dir / "proxy_cache" / f"{response.json()['id']}.mp4"
+    _assert_bt709_limited(proxy_file)
+
+    for index, color in enumerate(colors):
+        actual = _sample_managed_rgb(
+            proxy_file,
+            index * 0.4 + 0.2,
+            x=640,
+            y=360,
+        )
+        _assert_rgb_close(actual, color, tolerance=10)

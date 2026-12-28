@@ -29,6 +29,121 @@ class VideoInfo:
     height: int
     display_width: int
     display_height: int
+    color_space: str | None = None
+    color_transfer: str | None = None
+    color_primaries: str | None = None
+    color_range: str | None = None
+
+
+_UNKNOWN_COLOR_VALUES = {"", "unknown", "unspecified", "reserved"}
+
+_SPACE_VALUES = {
+    "bt709": "bt709",
+    "bt470bg": "bt470bg",
+    "smpte170m": "smpte170m",
+    "smpte240m": "smpte240m",
+    "fcc": "fcc",
+    "ycgco": "ycgco",
+    "gbr": "gbr",
+    "bt2020nc": "bt2020nc",
+}
+_PRIMARIES_VALUES = {
+    "bt709": "bt709",
+    "bt470m": "bt470m",
+    "bt470bg": "bt470bg",
+    "smpte170m": "smpte170m",
+    "smpte240m": "smpte240m",
+    "film": "film",
+    "bt2020": "bt2020",
+    "smpte428": "smpte428",
+    "smpte431": "smpte431",
+    "smpte432": "smpte432",
+    "jedec-p22": "jedec-p22",
+    "ebu3213": "ebu3213",
+}
+_TRANSFER_VALUES = {
+    "bt709": "bt709",
+    "bt470m": "bt470m",
+    "bt470bg": "bt470bg",
+    "smpte170m": "smpte170m",
+    "smpte240m": "smpte240m",
+    "linear": "linear",
+    "iec61966-2-1": "iec61966-2-1",
+    "iec61966-2-4": "iec61966-2-4",
+    "bt2020-10": "bt2020-10",
+    "bt2020-12": "bt2020-12",
+    "vlog": "vlog",
+}
+_RANGE_VALUES = {
+    "tv": "tv",
+    "limited": "tv",
+    "mpeg": "tv",
+    "pc": "pc",
+    "full": "pc",
+    "jpeg": "pc",
+}
+
+_PROXY_SETPARAMS = (
+    "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+)
+_PROXY_COLOR_OUTPUT_ARGS = [
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-color_range",
+    "tv",
+]
+
+
+def _clean_color_value(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned in _UNKNOWN_COLOR_VALUES:
+        return None
+    return cleaned
+
+
+def _proxy_color_filter(info: VideoInfo) -> str | None:
+    """Build a BT.709/limited conversion filter for explicitly tagged non-BT.709 input.
+
+    Untagged/unknown properties are not guessed: conversion only runs when at least one
+    property is explicitly tagged with a known non-target value. Missing properties are
+    treated as the target for that dimension so they are not altered.
+    """
+    specs = (
+        ("space", "ispace", info.color_space, _SPACE_VALUES),
+        ("range", "irange", info.color_range, _RANGE_VALUES),
+        ("primaries", "iprimaries", info.color_primaries, _PRIMARIES_VALUES),
+        ("trc", "itrc", info.color_transfer, _TRANSFER_VALUES),
+    )
+    targets = {"space": "bt709", "range": "tv", "primaries": "bt709", "trc": "bt709"}
+    inputs: dict[str, str] = {}
+    differs = False
+    for key, _option, raw, mapping in specs:
+        if raw is None:
+            inputs[key] = targets[key]
+            continue
+        mapped = mapping.get(raw)
+        if mapped is None:
+            # Explicit metadata the filter cannot faithfully convert: leave pixels alone.
+            return None
+        inputs[key] = mapped
+        if mapped != targets[key]:
+            differs = True
+    if not differs:
+        return None
+    options = [f"{option}={inputs[key]}" for key, option, _raw, _mapping in specs]
+    options += [
+        "space=bt709",
+        "range=tv",
+        "primaries=bt709",
+        "trc=bt709",
+    ]
+    return "colorspace=" + ":".join(options)
 
 
 class MediaTools:
@@ -144,7 +259,8 @@ class MediaTools:
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=r_frame_rate,width,height,sample_aspect_ratio:format=duration",
+            "stream=r_frame_rate,width,height,sample_aspect_ratio,"
+            "color_space,color_transfer,color_primaries,color_range:format=duration",
             "-of",
             "json",
             str(path),
@@ -210,6 +326,10 @@ class MediaTools:
             height=height,
             display_width=display_width,
             display_height=display_height,
+            color_space=_clean_color_value(stream.get("color_space")),
+            color_transfer=_clean_color_value(stream.get("color_transfer")),
+            color_primaries=_clean_color_value(stream.get("color_primaries")),
+            color_range=_clean_color_value(stream.get("color_range")),
         )
 
     async def _probe_video_end(
@@ -282,7 +402,13 @@ class MediaTools:
         fps_rational: str,
         cell_width: int,
         cell_height: int,
+        left_info: VideoInfo | None = None,
+        right_info: VideoInfo | None = None,
     ) -> None:
+        if left_info is None:
+            left_info = await self.probe_video_info(left)
+        if right_info is None:
+            right_info = await self.probe_video_info(right)
         output.parent.mkdir(parents=True, exist_ok=True)
         tmp = output.with_name(output.name + ".tmp.mp4")
         tmp.unlink(missing_ok=True)
@@ -291,10 +417,16 @@ class MediaTools:
             f"scale={cell_width}:{cell_height}:force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={cell_width}:{cell_height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
         )
+        left_color = _proxy_color_filter(left_info)
+        right_color = _proxy_color_filter(right_info)
+        left_prefix = f"{left_color}," if left_color else ""
+        right_prefix = f"{right_color}," if right_color else ""
         filter_graph = (
-            f"[0:v:0]{cell},fps={fps_rational},setpts=PTS-STARTPTS[l];"
-            f"[1:v:0]{cell},fps={fps_rational},setpts=PTS-STARTPTS[r];"
-            f"[l][r]hstack=inputs=2:shortest=1,format=yuv420p[v]"
+            f"[0:v:0]{left_prefix}{cell},fps={fps_rational},"
+            f"setpts=PTS-STARTPTS,format=yuv420p,{_PROXY_SETPARAMS}[l];"
+            f"[1:v:0]{right_prefix}{cell},fps={fps_rational},"
+            f"setpts=PTS-STARTPTS,format=yuv420p,{_PROXY_SETPARAMS}[r];"
+            f"[l][r]hstack=inputs=2:shortest=1,format=yuv420p,{_PROXY_SETPARAMS}[v]"
         )
         args = [
             "-ss",
@@ -323,7 +455,7 @@ class MediaTools:
         args += ["-t", f"{duration:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
         if audio != "none":
             args += ["-c:a", "aac", "-b:a", "128k"]
-        args += ["-movflags", "+faststart", str(tmp)]
+        args += [*_PROXY_COLOR_OUTPUT_ARGS, "-movflags", "+faststart", str(tmp)]
         try:
             await self._ffmpeg(args)
             os.replace(tmp, output)
@@ -337,10 +469,21 @@ class MediaTools:
         *,
         start: float,
         duration: float,
+        source_info: VideoInfo | None = None,
     ) -> None:
+        if source_info is None:
+            source_info = await self.probe_video_info(source)
         output.parent.mkdir(parents=True, exist_ok=True)
         tmp = output.with_name(output.name + ".tmp.mp4")
         tmp.unlink(missing_ok=True)
+        color_filter = _proxy_color_filter(source_info)
+        color_prefix = f"{color_filter}," if color_filter else ""
+        filters = (
+            f"{color_prefix}scale=w='trunc(iw*sar/2)*2':h=ih,setsar=1,"
+            "scale=1280:720:force_original_aspect_ratio=decrease:flags=lanczos,"
+            "pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"
+            f"format=yuv420p,{_PROXY_SETPARAMS}"
+        )
         args = [
             "-ss",
             f"{start:.3f}",
@@ -353,9 +496,7 @@ class MediaTools:
             "-map",
             "0:a:0?",
             "-vf",
-            "scale=w='trunc(iw*sar/2)*2':h=ih,setsar=1,"
-            "scale=1280:720:force_original_aspect_ratio=decrease:flags=lanczos,"
-            "pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+            filters,
             "-c:v",
             "libx264",
             "-preset",
@@ -368,6 +509,7 @@ class MediaTools:
             "aac",
             "-b:a",
             "128k",
+            *_PROXY_COLOR_OUTPUT_ARGS,
             "-movflags",
             "+faststart",
             str(tmp),

@@ -15,8 +15,8 @@ from .config import Config
 from .media import MediaTools
 
 PROXY_ID_RE = re.compile(r"^[0-9a-f]{24}$")
-PROXY_VERSION = "v5"
-SOURCE_PROXY_VERSION = "s4"
+PROXY_VERSION = "v6"
+SOURCE_PROXY_VERSION = "s5"
 MAX_CACHE_FILES = 100
 MAX_CACHE_BYTES = 2 * 1024**3
 
@@ -152,6 +152,8 @@ class ProxyService:
                         fps_rational=fps_rational,
                         cell_width=cell_width,
                         cell_height=cell_height,
+                        left_info=left_info,
+                        right_info=right_info,
                     )
                 num, den = (int(part) for part in fps_rational.split("/"))
                 meta = {
@@ -211,7 +213,9 @@ class ProxyService:
         async with self._lock(proxy_id):
             if not video_path.exists() or not meta_path.exists():
                 async with self._media_slots:
-                    fps_rational, source_duration = await self.media.probe_video(source)
+                    source_info = await self.media.probe_video_info(source)
+                    fps_rational = source_info.fps_rational
+                    source_duration = source_info.duration
                     if source_duration > 0 and timestamp >= source_duration - 0.01:
                         raise ValueError("timestamp is beyond the end of the source")
                     if source_duration > 0 and source_duration - timestamp < 0.05:
@@ -226,6 +230,7 @@ class ProxyService:
                         video_path,
                         start=timestamp,
                         duration=window,
+                        source_info=source_info,
                     )
                 num, den = (int(part) for part in fps_rational.split("/"))
                 meta = {
