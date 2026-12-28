@@ -34,7 +34,8 @@ export interface StageSpec {
 export interface Pipeline {
   id: string;
   slug: string;
-  name: string;
+  technical_name: string;
+  display_name: string | null;
   stages: StageSpec[];
   created_at: string;
   updated_at: string;
@@ -42,7 +43,8 @@ export interface Pipeline {
 
 export interface PipelineSnapshot {
   pipeline_id: string | null;
-  name: string;
+  technical_name: string;
+  display_name: string | null;
   slug: string;
   stages: StageSpec[];
 }
@@ -82,6 +84,15 @@ export interface Item {
   download_state: string;
   download_progress: number;
   download_error: string | null;
+  jellyfin_item_id: string | null;
+  jellyfin_rename_original: boolean;
+  jellyfin_original_filename: string | null;
+  jellyfin_original_path: string | null;
+  jellyfin_delivery_state: string;
+  jellyfin_delivery_progress: number;
+  jellyfin_delivery_error: string | null;
+  jellyfin_delivery_path: string | null;
+  can_retry_jellyfin: boolean;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -105,6 +116,7 @@ export interface PreviewSession {
   id: string;
   source_relpath: string;
   source_url: string | null;
+  source_jellyfin_id: string | null;
   timestamp: number;
   duration: number;
   clip_relpath: string;
@@ -133,6 +145,54 @@ export interface ExtraWindow {
   end: string;
 }
 
+export interface JellyfinSettings {
+  url: string;
+  api_key: string;
+}
+
+export interface JellyfinStatus {
+  configured: boolean;
+  api_key_set: boolean;
+}
+
+export interface JellyfinLibrary {
+  id: string;
+  name: string;
+  collection_type: string | null;
+}
+
+export interface JellyfinItem {
+  id: string;
+  label: string;
+  name: string;
+  filename: string;
+  canonical_stem: string;
+  mkv: boolean;
+  type: string;
+  production_year: number | null;
+  series_name: string | null;
+  season: number | null;
+  episode: number | null;
+  runtime_seconds: number | null;
+  size: number | null;
+}
+
+export interface JellyfinItemPage {
+  items: JellyfinItem[];
+  total: number;
+  start: number;
+  limit: number;
+}
+
+export interface JellyfinTestResult {
+  server_name: string | null;
+  version: string | null;
+  library_count: number;
+  plugin_ready: boolean;
+  plugin_version: string | null;
+  plugin_error: string | null;
+}
+
 export interface Settings {
   timezone: string;
   schedule_enabled: boolean;
@@ -141,10 +201,12 @@ export interface Settings {
   extra_windows: ExtraWindow[];
   inter_stage_delay_seconds: number;
   workers: Record<string, string>;
+  jellyfin: JellyfinSettings;
 }
 
 export interface AppState {
   settings: Settings;
+  jellyfin: JellyfinStatus;
   pipelines: Pipeline[];
   items: Item[];
   preview_sessions: PreviewSession[];

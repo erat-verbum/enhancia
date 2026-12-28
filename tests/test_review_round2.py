@@ -211,7 +211,7 @@ async def test_validation_rejects_nonfinite_and_malformed_inputs(env: Harness):
 
     bad_stage = await env.client.post(
         "/api/pipelines",
-        json={"name": "Bad", "stages": [{"worker": ["realviformer"], "options": {}}]},
+        json={"technical_name": "Bad", "stages": [{"worker": ["realviformer"], "options": {}}]},
     )
     assert bad_stage.status_code == 400
 

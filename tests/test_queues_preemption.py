@@ -103,7 +103,7 @@ async def test_priority_preempts_normal_mid_job_and_resumes_same_worker_job(env:
     assert (await env.item(urgent["id"]))["status"] == "running"
     waiting = await env.item(normal["id"])
     assert waiting["status"] == "preempted"
-    assert waiting["wait_reason"] == "waiting for higher-priority work"
+    assert waiting["wait_reason"] == "waiting for higher-priority jobs"
     with env.workers["realviformer"].lock:
         assert env.workers["realviformer"].jobs[normal_job_id]["state"] == "suspended"
 
@@ -298,6 +298,6 @@ async def test_rerun_creates_new_item_with_snapshot_and_unique_output(env: Harne
     assert new_item["id"] != item["id"]
     assert new_item["queue"] == "priority"
     assert new_item["pipeline_snapshot"]["stages"][0]["worker"] == "realviformer"
-    assert new_item["output_relpath"] == "pipe/outputs/film (2).mkv"
+    assert new_item["output_relpath"] == "pipe/outputs/film - Enhanced (Pipe) (2).mkv"
     # Original completed item doesn't block its source.
     assert (await env.client.post(f"/api/items/{item['id']}/rerun", json={})).status_code == 201

@@ -9,8 +9,8 @@
 
 <div class="page work-page">
   <PageHeader
-    title="Work"
-    description="Active queues and finished work across the orchestrator."
+    title="Jobs"
+    description="Active queues and finished jobs across the orchestrator."
   />
   <QueueView {state} />
   <HistoryView {state} />

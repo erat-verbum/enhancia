@@ -1,10 +1,13 @@
 <script lang="ts">
   import { pipelineDisplayName } from '../compare';
   import {
+    deliveryStatusLabel,
     formatDateTime,
     formatDuration,
     isTerminal,
+    pipelineLabel,
     statusLabel,
+    waitReasonLabel,
   } from '../format';
   import type { ActionMenuItem, Item } from '../types';
   import ActionMenu from './ActionMenu.svelte';
@@ -27,8 +30,6 @@
     'downloading',
     'paused',
     'preempted',
-    'suspended',
-    'suspending',
   ]);
 
   $: terminal = isTerminal(item.status);
@@ -36,7 +37,7 @@
     variant === 'queue' &&
     item.kind === 'full' &&
     (item.status === 'queued' || item.status === 'waiting_schedule');
-  $: waitReason = item.wait_reason?.trim() ?? '';
+  $: waitReason = waitReasonLabel(item.wait_reason);
   $: showWait =
     waitReason.length > 0 &&
     waitReason.toLowerCase() !== statusLabel(item.status).trim().toLowerCase();
@@ -134,8 +135,18 @@
       <button type="button" class="work-row-open history-open" onclick={onOpen}>
         <strong class="row-title truncate">{item.label}</strong>
         <span class={`badge status-${item.status}`}>{statusLabel(item.status)}</span>
+        {#if item.jellyfin_delivery_state && item.jellyfin_delivery_state !== 'none'}
+          <span
+            class={`jellyfin-delivery-chip ${item.jellyfin_delivery_state}`}
+            title={item.jellyfin_delivery_error ??
+              item.jellyfin_delivery_path ??
+              deliveryStatusLabel(item.jellyfin_delivery_state)}
+          >
+            {deliveryStatusLabel(item.jellyfin_delivery_state)}
+          </span>
+        {/if}
         {#if showWait}<span class="wait-reason">{waitReason}</span>{/if}
-        <span class="history-pipeline truncate">{item.pipeline_snapshot.name}</span>
+        <span class="history-pipeline truncate">{pipelineLabel(item.pipeline_snapshot)}</span>
         {#if item.queue}<span class="history-queue">{item.queue}</span>{/if}
         <span class="history-time">{formatDateTime(item.finished_at ?? item.updated_at)}</span>
       </button>
@@ -206,11 +217,14 @@
     </div>
     <div class="row-meta card-meta card-summary">
       {#if item.kind === 'full'}
-        <span>{item.pipeline_snapshot.name}</span>
+        <span>{pipelineLabel(item.pipeline_snapshot)}</span>
       {:else}
         <span>{item.pipeline_snapshot.stages.map((stage) => stage.worker).join(' → ')}</span>
       {/if}
       <span>Stage {Math.min(item.stage_index + 1, item.stages.length)}/{item.stages.length}</span>
+      {#if item.jellyfin_delivery_state === 'scheduled'}
+        <span>Jellyfin on completion</span>
+      {/if}
       {#if item.status === 'downloading' && item.download_progress > 0}
         <span>Download {Math.round(item.download_progress)}%</span>
       {/if}
@@ -449,5 +463,35 @@
     .history-open {
       flex-basis: 100%;
     }
+  }
+
+  .jellyfin-delivery-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.08rem 0.4rem;
+    border: 1px solid var(--border-soft);
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .jellyfin-delivery-chip.delivered {
+    color: #8fd6a8;
+    border-color: rgba(105, 200, 140, 0.35);
+  }
+
+  .jellyfin-delivery-chip.uploading,
+  .jellyfin-delivery-chip.pending {
+    color: #f0cf8a;
+    border-color: rgba(240, 207, 138, 0.35);
+  }
+
+  .jellyfin-delivery-chip.failed {
+    color: #f09090;
+    border-color: rgba(226, 100, 100, 0.45);
   }
 </style>

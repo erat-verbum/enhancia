@@ -24,6 +24,9 @@ export interface AppRoute {
   previewSource: string | null;
   libraryPath: string;
   libraryFile: string | null;
+  librarySource: 'local' | 'jellyfin';
+  jellyfinLibrary: string;
+  jellyfinItem: string | null;
   itemId: string | null;
   newJob: boolean;
   jobSource: string | null;
@@ -42,6 +45,9 @@ function defaultRoute(): AppRoute {
     previewSource: null,
     libraryPath: '',
     libraryFile: null,
+    librarySource: 'local',
+    jellyfinLibrary: '',
+    jellyfinItem: null,
     itemId: null,
     newJob: false,
     jobSource: null,
@@ -52,6 +58,19 @@ function defaultRoute(): AppRoute {
 function parseOffset(value: string | null): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+const JELLYFIN_SOURCE_PREFIX = 'jellyfin:';
+const JELLYFIN_SOURCE_ITEM_RE = /^[A-Za-z0-9-]{8,64}$/;
+
+export function jellyfinSource(itemId: string): string {
+  return `${JELLYFIN_SOURCE_PREFIX}${itemId}`;
+}
+
+export function jellyfinItemIdFromSource(source: string | null): string | null {
+  if (!source || !source.startsWith(JELLYFIN_SOURCE_PREFIX)) return null;
+  const itemId = source.slice(JELLYFIN_SOURCE_PREFIX.length);
+  return JELLYFIN_SOURCE_ITEM_RE.test(itemId) ? itemId : null;
 }
 
 export function parseHash(raw: string): AppRoute {
@@ -106,9 +125,12 @@ export function parseHash(raw: string): AppRoute {
   }
 
   const query = new URLSearchParams(rawQuery);
+  route.jellyfinLibrary = query.get('jfLib') ?? '';
   if (route.view === 'media' && route.mediaTab === 'library') {
     route.libraryPath = query.get('path') ?? '';
     route.libraryFile = query.get('file');
+    route.librarySource = query.get('source') === 'jellyfin' ? 'jellyfin' : 'local';
+    route.jellyfinItem = query.get('jfItem');
   }
   if (route.view === 'media' && route.mediaTab === 'review') {
     route.previewSession = query.get('session') ?? route.previewSession;
@@ -152,6 +174,15 @@ export function serializeRoute(route: AppRoute): string {
   if (route.view === 'media' && route.mediaTab === 'library') {
     if (route.libraryPath) query.set('path', route.libraryPath);
     if (route.libraryFile) query.set('file', route.libraryFile);
+    if (route.librarySource === 'jellyfin') {
+      query.set('source', 'jellyfin');
+      if (route.jellyfinLibrary) query.set('jfLib', route.jellyfinLibrary);
+      if (route.jellyfinItem) query.set('jfItem', route.jellyfinItem);
+    } else if ((route.previewNew || route.newJob) && route.jellyfinLibrary) {
+      query.set('jfLib', route.jellyfinLibrary);
+    }
+  } else if ((route.previewNew || route.newJob) && route.jellyfinLibrary) {
+    query.set('jfLib', route.jellyfinLibrary);
   }
   if (route.view === 'media' && route.mediaTab === 'review' && route.previewSession) {
     query.set('session', route.previewSession);

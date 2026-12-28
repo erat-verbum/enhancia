@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { pipelineLabel } from '../format';
   import StagesEditor from './StagesEditor.svelte';
   import type { AppState, CandidateDraft } from '../types';
 
@@ -24,21 +25,21 @@
   <div class="form-grid">
     <label class="field">
       <span class="option-label">Label</span>
-      <input type="text" placeholder={`Config ${index + 1}`} bind:value={candidate.label} disabled={disabled} />
+      <input type="text" placeholder={`Candidate ${index + 1}`} bind:value={candidate.label} disabled={disabled} />
     </label>
     <label class="field">
-      <span class="option-label">Configuration source</span>
+      <span class="option-label">Candidate type</span>
       <select bind:value={candidate.mode} disabled={disabled}>
-        <option value="template">Named pipeline template</option>
-        <option value="custom">Ad-hoc stages and options</option>
+        <option value="template">Pipeline</option>
+        <option value="custom">Custom stages</option>
       </select>
     </label>
     {#if candidate.mode === 'template'}
       <label class="field">
-        <span class="option-label">Pipeline template</span>
+        <span class="option-label">Pipeline</span>
         <select bind:value={candidate.pipeline_id} disabled={disabled}>
           {#each state.pipelines as pipeline}
-            <option value={pipeline.id}>{pipeline.name}</option>
+            <option value={pipeline.id}>{pipelineLabel(pipeline)}</option>
           {/each}
         </select>
       </label>

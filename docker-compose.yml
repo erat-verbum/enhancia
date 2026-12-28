@@ -5,11 +5,18 @@
 # The worker images must implement POST /jobs/{id}/suspend for preemption to work.
 #
 # Copy .env.example to .env or export the image variables to pin worker releases.
+# For the published server image instead of a local build, set ENHANCIA_IMAGE to a release
+# tag (for example ENHANCIA_IMAGE=ghcr.io/erat-verbum/enhancia-server:v0.1.0) and run
+# `docker compose up --no-build`; pin a tag rather than latest for reproducible deploys.
 
 services:
   server:
-    build: .
-    image: enhancia-server:local
+    build:
+      context: .
+      args:
+        ENHANCIA_UID: ${ENHANCIA_UID:-1000}
+        ENHANCIA_GID: ${ENHANCIA_GID:-1000}
+    image: ${ENHANCIA_IMAGE:-enhancia-server:local}
     ports:
       - "${ENHANCIA_PORT:-8090}:8090"
     environment:

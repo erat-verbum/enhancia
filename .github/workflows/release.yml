@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  plugin-release:
+    name: Package Jellyfin plugin
+    needs: ci
+    runs-on: ubuntu-latest
+    outputs:
+      zip_name: ${{ steps.package.outputs.zip_name }}
+      plugin_version: ${{ steps.package.outputs.plugin_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Build Jellyfin plugin
+        run: ./jellyfin-plugin/build.sh
+      - name: Verify plugin artifacts
+        run: |
+          test -f jellyfin-plugin/dist/Enhancia/Enhancia.Plugin.dll
+          test -f jellyfin-plugin/dist/Enhancia/meta.json
+          test -f jellyfin-plugin/dist/Enhancia/enhancia-banner.png
+          test -f jellyfin-plugin/dist/Enhancia/LICENSE
+      - name: Package plugin release zip
+        id: package
+        run: |
+          PLUGIN_VERSION=$(python3 -c 'import json; print(json.load(open("jellyfin-plugin/dist/Enhancia/meta.json"))["version"])')
+          ZIP_NAME="enhancia-jellyfin-${PLUGIN_VERSION}.zip"
+          (cd jellyfin-plugin/dist && zip -qr "../../${ZIP_NAME}" Enhancia)
+          sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+          echo "plugin_version=${PLUGIN_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+      - name: Upload plugin zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: enhancia-jellyfin-plugin
+          path: |
+            ${{ steps.package.outputs.zip_name }}
+            ${{ steps.package.outputs.zip_name }}.sha256
+
+  docker:
+    name: Build and push Docker image
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/enhancia-server:${{ github.ref_name }}
+            ghcr.io/${{ github.repository_owner }}/enhancia-server:latest
+          build-args: |
+            ENHANCIA_VERSION=${{ github.ref_name }}
+            VCS_REF=${{ github.sha }}
+      - name: Make GHCR package public
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api --method PATCH /user/packages/container/enhancia-server/visibility -f visibility=public
+
+  github-release:
+    name: Publish GitHub release
+    needs: [ci, plugin-release, docker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download plugin zip artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: enhancia-jellyfin-plugin
+          path: release-assets
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          heading = re.compile(
+              rf"^##\s+{re.escape(tag)}(?:\s+-\s+.*)?\s*$", re.MULTILINE
+          )
+          match = heading.search(text)
+          notes = ""
+          if match:
+              rest = text[match.end():]
+              next_heading = re.search(r"^##\s+", rest, re.MULTILINE)
+              section = rest[: next_heading.start()] if next_heading else rest
+              notes = section.strip()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              if notes:
+                  pathlib.Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
+                  output.write("has_notes=true\n")
+              else:
+                  output.write("has_notes=false\n")
+          PY
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ZIP="release-assets/${{ needs.plugin-release.outputs.zip_name }}"
+          if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+            gh release create "$TAG" "$ZIP" "${ZIP}.sha256" \
+              --title "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" "$ZIP" "${ZIP}.sha256" \
+              --title "$TAG" --generate-notes
+          fi

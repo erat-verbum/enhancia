@@ -3,7 +3,7 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import Icon from './Icon.svelte';
   import type { ActionMenuItem } from '../types';
 
@@ -12,17 +12,40 @@
   export let title = 'Actions';
 
   let open = false;
+  let triggerEl: HTMLButtonElement;
+  let panelEl: HTMLDivElement;
+  let previousFocus: HTMLElement | null = null;
 
-  function close() {
+  function enabledMenuItems(): HTMLButtonElement[] {
+    return panelEl
+      ? Array.from(
+          panelEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+        )
+      : [];
+  }
+
+  function close(restoreToTrigger = false) {
     if (!open) return;
     open = false;
     if (activeClose === close) activeClose = null;
+    if (restoreToTrigger) {
+      const target =
+        previousFocus && previousFocus.isConnected ? previousFocus : triggerEl;
+      target?.focus({ preventScroll: true });
+    }
+    previousFocus = null;
   }
 
   function openMenu() {
     if (activeClose && activeClose !== close) activeClose();
     activeClose = close;
+    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     open = true;
+    void tick().then(() => {
+      if (!open) return;
+      const first = enabledMenuItems()[0];
+      (first ?? panelEl)?.focus({ preventScroll: true });
+    });
   }
 
   function toggle(event: MouseEvent) {
@@ -36,24 +59,62 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (open && event.key === 'Escape') close();
+    if (!open || event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    close(true);
+  }
+
+  function handlePanelKeydown(event: KeyboardEvent) {
+    if (!open) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      close(true);
+      return;
+    }
+    const entries = enabledMenuItems();
+    if (entries.length === 0) return;
+    const current = entries.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      entries[(current + 1 + entries.length) % entries.length].focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      entries[(current - 1 + entries.length) % entries.length].focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      entries[0].focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      entries[entries.length - 1].focus();
+    }
   }
 
   function select(item: ActionMenuItem) {
     if (item.disabled) return;
     close();
+    triggerEl?.focus({ preventScroll: true });
     item.onSelect();
   }
 
+  onMount(() => {
+    window.addEventListener('keydown', handleWindowKeydown, true);
+  });
+
   onDestroy(() => {
+    window.removeEventListener('keydown', handleWindowKeydown, true);
     if (activeClose === close) activeClose = null;
   });
 </script>
 
-<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
+<svelte:window onclick={handleWindowClick} />
 
 <div class="action-menu">
   <button
+    bind:this={triggerEl}
     type="button"
     class="icon-button action-menu-trigger"
     aria-label={label}
@@ -66,16 +127,12 @@
   </button>
   {#if open}
     <div
+      bind:this={panelEl}
       class="action-menu-panel"
       role="menu"
       tabindex="-1"
       onclick={(event) => event.stopPropagation()}
-      onkeydown={(event) => {
-        if (event.key === 'Escape') {
-          event.stopPropagation();
-          close();
-        }
-      }}
+      onkeydown={handlePanelKeydown}
     >
       {#each items as item}
         <button

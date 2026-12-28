@@ -5,7 +5,7 @@
   import ItemInspector from './lib/components/ItemInspector.svelte';
   import WorkComposer from './lib/components/WorkComposer.svelte';
   import { buildCompareOptions } from './lib/compare';
-  import { initRouter, navigate, navigateView, route } from './lib/router';
+  import { initRouter, navigate, navigateView, route, type CompareRoute } from './lib/router';
   import { describeSchedule } from './lib/schedule';
   import { appState, closeCompare, compareRequest, connectEvents, connectionError } from './lib/stores';
   import { isTerminal } from './lib/format';
@@ -15,7 +15,7 @@
   import WorkView from './views/WorkView.svelte';
 
   const navItems = [
-    { id: 'work', label: 'Work', icon: 'jobs' },
+    { id: 'work', label: 'Jobs', icon: 'jobs' },
     { id: 'media', label: 'Media', icon: 'library' },
     { id: 'setup', label: 'Setup', icon: 'settings' },
   ] as const;
@@ -99,6 +99,10 @@
     });
   }
 
+  function updateCompare(next: CompareRoute) {
+    navigate({ compare: next });
+  }
+
   function workerActivity(workerId: string): { item: Item; stageIndex: number; percent: number } | null {
     if (!state) return null;
     for (const item of state.items) {
@@ -174,8 +178,8 @@
                 <strong>Schedule: {scheduleSummary.label}</strong>
                 <p class="muted small">{scheduleSummary.detail}</p>
                 <p class="muted small">
-                  Normal-queue stages follow the windows; priority and preview work always
-                  bypasses them.
+                  Normal-queue stages follow the windows; priority jobs and preview renders
+                  always bypass them.
                 </p>
                 <button type="button" class="secondary small" onclick={openSettings}>
                   Schedule settings
@@ -231,7 +235,7 @@
           <button
             type="button"
             class="status-chip"
-            title={`${activeFullCount} full-run and ${activePreviewCount} preview active`}
+            title={`${activeFullCount} full-run jobs and ${activePreviewCount} preview renders active`}
             onclick={() => {
               statusOpen = null;
               navigateView('work');
@@ -247,7 +251,7 @@
 
       <button type="button" class="primary new-trigger" onclick={openComposer}>
         <Icon name="add" size={15} />
-        <span>New work</span>
+        <span>New job</span>
       </button>
     </header>
 
@@ -278,6 +282,7 @@
     {state}
     initialMode={composerMode}
     initialSource={composerSource}
+    initialJellyfinLibrary={$route.jellyfinLibrary}
     onClose={closeComposer}
   />
 {/if}
@@ -303,6 +308,7 @@
     rightOffset={$compareRequest.rightOffset}
     choices={compareChoices}
     onclose={closeCompare}
+    onchange={updateCompare}
   />
 {/if}
 

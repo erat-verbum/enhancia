@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 
-async function nav(page: Page, label: 'Work' | 'Media' | 'Setup') {
+async function nav(page: Page, label: 'Jobs' | 'Media' | 'Setup') {
   await page.locator('.nav-button').filter({ hasText: label }).click();
 }
 
@@ -20,7 +20,7 @@ async function openApp(page: Page) {
   await page.goto('/');
   await expect(page.locator('.sidebar')).toBeVisible();
   await expect(page.locator('.topbar')).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Work', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Jobs', exact: true })).toBeVisible();
   await expect(page).toHaveURL(/#\/work$/);
 }
 
@@ -44,7 +44,8 @@ test('pipeline editing: create, validate options, save, reload', async ({ page }
   await expect(page).toHaveURL(/#\/setup\/pipelines\/[^/?]+/);
   await page.getByRole('button', { name: '+ New pipeline' }).click();
   await expect(page).toHaveURL(/#\/setup\/pipelines\/new$/);
-  await page.getByPlaceholder('e.g. DVD Restoration').fill('E2E Pipeline');
+  await page.getByPlaceholder('e.g. Upscale 4x').fill('E2E Pipeline');
+  await page.getByPlaceholder('e.g. DVD Restoration').fill('E2E Display');
   await expect(page.getByText('No stages yet')).toBeVisible();
 
   // Adding a FlashVSR+ stage requires its mode option; the backend rejects missing required options.
@@ -56,11 +57,32 @@ test('pipeline editing: create, validate options, save, reload', async ({ page }
   await expect(page.getByText('option \'mode\' is required for flashvsrplus')).toBeVisible();
 
   await page.locator('.options-grid .option-field select').first().selectOption('4x');
-  await page.getByRole('button', { name: 'Create pipeline' }).click();
-  await expect(page.getByText('Pipeline created.')).toBeVisible();
+  let releaseCreate!: () => void;
+  const createReleased = new Promise<void>((resolve) => (releaseCreate = resolve));
+  let createIntercepted!: () => void;
+  const createRequested = new Promise<void>((resolve) => (createIntercepted = resolve));
+  const createHandler = async (route: import('@playwright/test').Route) => {
+    if (route.request().method() === 'POST') {
+      createIntercepted();
+      await createReleased;
+    }
+    await route.continue();
+  };
+  await page.route('**/api/pipelines', createHandler);
+  try {
+    await page.getByRole('button', { name: 'Create pipeline' }).click();
+    await createRequested;
+    await expect(page.getByPlaceholder('e.g. Upscale 4x')).toBeDisabled();
+    await expect(page.getByPlaceholder('e.g. DVD Restoration')).toBeDisabled();
+    releaseCreate();
+    await expect(page.getByText('Pipeline created.')).toBeVisible();
+  } finally {
+    releaseCreate();
+    await page.unroute('**/api/pipelines', createHandler);
+  }
   await expect(page.locator('.editor-save-bar')).not.toContainText('Unsaved changes');
   await expect(page).toHaveURL(/#\/setup\/pipelines\/[^/?]+/);
-  const createdItem = page.locator('.side-list .side-item').filter({ hasText: 'E2E Pipeline' });
+  const createdItem = page.locator('.side-list .side-item').filter({ hasText: 'E2E Display' });
   await expect(createdItem).toBeVisible();
   await expect(createdItem.locator('.stage-pill')).toContainText('1 stage');
 
@@ -69,6 +91,33 @@ test('pipeline editing: create, validate options, save, reload', async ({ page }
   await page.getByRole('button', { name: 'Add stage' }).click();
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(page.getByText('Pipeline saved.')).toBeVisible();
+
+  // Identity fields lock while a save request is in flight.
+  let releaseSave!: () => void;
+  const saveReleased = new Promise<void>((resolve) => (releaseSave = resolve));
+  let saveIntercepted!: () => void;
+  const saveRequested = new Promise<void>((resolve) => (saveIntercepted = resolve));
+  const lockHandler = async (route: import('@playwright/test').Route) => {
+    if (route.request().method() === 'PUT') {
+      saveIntercepted();
+      await saveReleased;
+    }
+    await route.continue();
+  };
+  await page.route('**/api/pipelines/*', lockHandler);
+  try {
+    await page.getByPlaceholder('e.g. Upscale 4x').fill('E2E Pipeline Locked');
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    await saveRequested;
+    await expect(page.getByPlaceholder('e.g. Upscale 4x')).toBeDisabled();
+    await expect(page.getByPlaceholder('e.g. DVD Restoration')).toBeDisabled();
+    releaseSave();
+    await expect(page.getByText('Pipeline saved.')).toBeVisible();
+    await expect(page.locator('.editor-save-bar')).not.toContainText('Unsaved changes');
+  } finally {
+    releaseSave();
+    await page.unroute('**/api/pipelines/*', lockHandler);
+  }
 
   await waitForAllTerminal(page);
   await page.reload();
@@ -105,7 +154,7 @@ test('hash routes preserve setup, media tabs and library selection across reload
     'aria-selected',
     'true',
   );
-  await expect(page.getByPlaceholder('e.g. DVD Restoration')).toHaveValue(pipelineName);
+  await expect(page.getByPlaceholder('e.g. Upscale 4x')).toHaveValue(pipelineName);
 
   await page.getByRole('tab', { name: /^Schedule & Workers/ }).click();
   await expect(page).toHaveURL(/#\/setup\/settings$/);
@@ -166,7 +215,7 @@ test('add local items, reorder queued items, promote and complete', async ({ pag
   await openApp(page);
   const pipelineResponse = await page.request.get('/api/state');
   const state = await pipelineResponse.json();
-  const pipeline = state.pipelines.find((p: { name: string }) => p.name === 'Upscale');
+  const pipeline = state.pipelines.find((p: { technical_name: string }) => p.technical_name === 'Upscale');
   expect(pipeline).toBeTruthy();
 
   // Add one item through the UI, then add three more through the API for queue depth.
@@ -204,7 +253,7 @@ test('add local items, reorder queued items, promote and complete', async ({ pag
   const lastCard = normalCards.nth(3);
   const lastLabel = (await lastCard.locator('.row-title').textContent()) ?? '';
   await lastCard.getByRole('button', { name: `Actions for ${lastLabel}` }).click();
-  await lastCard.getByRole('menuitem', { name: 'Move to priority' }).click();
+  await lastCard.getByRole('menuitem', { name: 'Move to Priority queue' }).click();
   await expect(page.locator('.priority-lane .queue-card')).toHaveCount(1);
   await expect(page.locator('.priority-lane .queue-card').first()).toContainText(lastLabel);
 
@@ -239,7 +288,7 @@ test('add local items, reorder queued items, promote and complete', async ({ pag
 
   await waitForAllTerminal(page);
   // Work shows history below the active lanes without switching tabs.
-  const completedCard = page.locator('.history-card').filter({ hasText: 'completed' }).first();
+  const completedCard = page.locator('.history-card').filter({ hasText: 'Completed' }).first();
   await expect(completedCard).toBeVisible();
   await expect(completedCard.locator('.history-paths')).toBeVisible();
 
@@ -254,25 +303,31 @@ test('add local items, reorder queued items, promote and complete', async ({ pag
   await expect(page).not.toHaveURL(/item=/);
 
   const historyLabel = (await completedCard.locator('.row-title').textContent()) ?? '';
-  await completedCard.getByRole('button', { name: `Actions for ${historyLabel}` }).click();
+  const historyMenuButton = completedCard.getByRole('button', {
+    name: `Actions for ${historyLabel}`,
+  });
+  await historyMenuButton.click();
   await expect(completedCard.locator('.action-menu-panel')).toBeVisible();
-  await expect(completedCard.getByRole('menuitem', { name: 'Compare', exact: true })).toBeVisible();
+  const compareMenuItem = completedCard.getByRole('menuitem', { name: 'Compare', exact: true });
+  await expect(compareMenuItem).toBeVisible();
+  await expect(compareMenuItem).toBeFocused();
   await expect(
     completedCard.getByRole('menuitem', { name: 'Re-run · Normal queue' }),
   ).toBeVisible();
   await expect(
     completedCard.getByRole('menuitem', { name: 'Re-run · Priority queue' }),
   ).toBeVisible();
-  await expect(completedCard.getByRole('menuitem', { name: 'Delete record' })).toBeVisible();
+  await expect(completedCard.getByRole('menuitem', { name: 'Delete job' })).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(completedCard.locator('.action-menu-panel')).toHaveCount(0);
+  await expect(historyMenuButton).toBeFocused();
 });
 
 test('preview session renders a candidate and slider comparison opens', async ({ page }) => {
   await openApp(page);
   await openMediaTab(page, 'Review');
   await expect(page).toHaveURL(/#\/media\/review$/);
-  await page.getByRole('button', { name: '+ New preview session' }).click();
+  await page.getByRole('button', { name: '+ Create preview session' }).click();
   const composer = page.locator('.work-composer-modal');
   await expect(composer).toBeVisible();
   await expect(composer.locator('.work-mode button.active')).toHaveText('Preview');
@@ -286,14 +341,14 @@ test('preview session renders a candidate and slider comparison opens', async ({
   await expect(composer).toHaveCount(0);
   await expect(page.getByText('Preview session created.')).toBeVisible();
   await expect(page.locator('.preview-render-row')).toHaveCount(1);
-  await expect(page.locator('.preview-render-row .badge')).toHaveText('completed', { timeout: 15_000 });
+  await expect(page.locator('.preview-render-row .badge')).toHaveText('Completed', { timeout: 15_000 });
   await expect(page.locator('.review-viewer video')).toBeVisible({ timeout: 20_000 });
   await expect(page).toHaveURL(/#\/media\/review\?session=prev_/);
 
   // A bare review URL auto-selects the available session and survives reload.
   await page.goto('/#/media/review');
   await expect(page.getByRole('heading', { name: 'Media', exact: true })).toBeVisible();
-  await expect(page.locator('.preview-render-row .badge')).toHaveText('completed', { timeout: 15_000 });
+  await expect(page.locator('.preview-render-row .badge')).toHaveText('Completed', { timeout: 15_000 });
   await expect(page).toHaveURL(/#\/media\/review\?session=prev_/);
   await expect(page.locator('.review-viewer video')).toBeVisible({ timeout: 20_000 });
 
@@ -303,7 +358,7 @@ test('preview session renders a candidate and slider comparison opens', async ({
   await pipelineLink.click();
   const pipelineModal = page.locator('.pipeline-inspect-modal');
   await expect(pipelineModal).toBeVisible();
-  await expect(pipelineModal).toContainText('Pipeline used for Config 1');
+  await expect(pipelineModal).toContainText('Pipeline used for Candidate 1');
   await expect(pipelineModal).toContainText('Stage 1: RealViformer');
   await expect(pipelineModal).toContainText('Mode');
   await page.keyboard.press('Escape');
@@ -329,7 +384,7 @@ test('preview session renders a candidate and slider comparison opens', async ({
   await expect(compareChoices.nth(1).locator('option:checked')).toContainText('Upscale');
   const previewChoiceValue = await compareChoices
     .nth(1)
-    .locator('option', { hasText: 'Preview: Config 1 — Upscale' })
+    .locator('option', { hasText: 'Preview render: Candidate 1 — Upscale' })
     .getAttribute('value');
   expect(previewChoiceValue).toBeTruthy();
   const canvas = modal.locator('canvas');
@@ -456,13 +511,51 @@ test('preview session renders a candidate and slider comparison opens', async ({
     )
     .toBe(true);
 
+  // Side changes/swap are reflected in the URL and survive reload/back/forward.
+  await expect(page).toHaveURL(/cmp_l=/);
+  await expect(page).toHaveURL(/cmp_r=/);
+  const leftSelectionBeforeReload = (
+    await compareChoices.nth(0).locator('option:checked').textContent()
+  )?.trim();
+  const rightSelectionBeforeReload = (
+    await compareChoices.nth(1).locator('option:checked').textContent()
+  )?.trim();
+  await page.reload();
+  await expect(modal).toBeVisible();
+  await expect(modal.locator('.canvas-overlay')).toHaveCount(0, { timeout: 20_000 });
+  const reloadedChoices = modal.locator('.compare-choices select');
+  await expect(reloadedChoices.nth(0).locator('option:checked')).toHaveText(
+    leftSelectionBeforeReload ?? '',
+  );
+  await expect(reloadedChoices.nth(1).locator('option:checked')).toHaveText(
+    rightSelectionBeforeReload ?? '',
+  );
+
+  await modal.getByTitle('Swap left and right').click();
+  await expect(reloadedChoices.nth(0).locator('option:checked')).toHaveText(
+    rightSelectionBeforeReload ?? '',
+  );
+  await expect(reloadedChoices.nth(1).locator('option:checked')).toHaveText(
+    leftSelectionBeforeReload ?? '',
+  );
+  await page.goBack();
+  await expect(modal).toBeVisible();
+  await expect(modal.locator('.compare-choices select').nth(0).locator('option:checked')).toHaveText(
+    leftSelectionBeforeReload ?? '',
+  );
+  await page.goForward();
+  await expect(modal).toBeVisible();
+  await expect(modal.locator('.compare-choices select').nth(0).locator('option:checked')).toHaveText(
+    rightSelectionBeforeReload ?? '',
+  );
+
   // Focus is on a control inside the modal; Escape must still close it.
   await page.keyboard.press('Escape');
   await expect(modal).toHaveCount(0);
 
   // Delete the session removes its preview records and files.
   page.once('dialog', (dialog) => dialog.accept());
-  await page.getByRole('button', { name: 'Delete session' }).click();
+  await page.getByRole('button', { name: 'Delete preview session' }).click();
   await expect(page.getByText('Preview session deleted.')).toBeVisible();
 });
 
@@ -470,18 +563,18 @@ test('pipeline save response does not overwrite another selected pipeline', asyn
   await openApp(page);
   await openSetupTab(page, 'Pipelines');
   const state = await (await page.request.get('/api/state')).json();
-  const first = state.pipelines.find((p: { name: string }) => p.name === 'Upscale');
+  const first = state.pipelines.find((p: { technical_name: string }) => p.technical_name === 'Upscale');
   const second = state.pipelines.find(
-    (p: { name: string }) => p.name === 'Convert and Upscale',
+    (p: { technical_name: string }) => p.technical_name === 'Convert and Upscale',
   );
   expect(first && second).toBeTruthy();
-  const nameInput = page.getByPlaceholder('e.g. DVD Restoration');
+  const nameInput = page.getByPlaceholder('e.g. Upscale 4x');
   const pipelineButton = (name: string) =>
     page
       .locator('.side-list .side-item')
       .filter({ has: page.locator('strong', { hasText: new RegExp(`^${name}$`) }) });
-  await pipelineButton(first.name).click();
-  await expect(nameInput).toHaveValue(first.name);
+  await pipelineButton(first.technical_name).click();
+  await expect(nameInput).toHaveValue(first.technical_name);
 
   let interceptedResolve!: () => void;
   const intercepted = new Promise<void>((resolve) => (interceptedResolve = resolve));
@@ -498,11 +591,11 @@ test('pipeline save response does not overwrite another selected pipeline', asyn
   try {
     await page.getByRole('button', { name: 'Save changes' }).click();
     await intercepted;
-    await pipelineButton(second.name).click();
-    await expect(nameInput).toHaveValue(second.name);
+    await pipelineButton(second.technical_name).click();
+    await expect(nameInput).toHaveValue(second.technical_name);
     releaseResolve();
     await page.waitForTimeout(200);
-    await expect(nameInput).toHaveValue(second.name);
+    await expect(nameInput).toHaveValue(second.technical_name);
   } finally {
     releaseResolve();
     await page.unroute('**/api/pipelines/*', handler);
@@ -512,10 +605,10 @@ test('pipeline save response does not overwrite another selected pipeline', asyn
 test('editing an item pipeline keeps its displayed custom output filename', async ({ page }) => {
   await openApp(page);
   const state = await (await page.request.get('/api/state')).json();
-  const base = state.pipelines.find((p: { name: string }) => p.name === 'Upscale');
+  const base = state.pipelines.find((p: { technical_name: string }) => p.technical_name === 'Upscale');
   expect(base).toBeTruthy();
   const targetResponse = await page.request.post('/api/pipelines', {
-    data: { name: 'Review Target', stages: [{ worker: 'realviformer', options: {} }] },
+    data: { technical_name: 'Review Target', stages: [{ worker: 'realviformer', options: {} }] },
   });
   expect(targetResponse.status()).toBe(201);
   const target = await targetResponse.json();
@@ -551,7 +644,15 @@ test('editing an item pipeline keeps its displayed custom output filename', asyn
   const drawer = page.locator('.inspector-drawer');
   await expect(drawer).toBeVisible();
   await drawer.locator('select').first().selectOption(target.id);
-  await drawer.getByRole('button', { name: 'Save item' }).click();
+  let discardPromptSeen = false;
+  page.once('dialog', async (dialog) => {
+    discardPromptSeen = true;
+    await dialog.dismiss();
+  });
+  await page.keyboard.press('Escape');
+  await expect.poll(() => discardPromptSeen).toBe(true);
+  await expect(drawer).toBeVisible();
+  await drawer.getByRole('button', { name: 'Save job' }).click();
   await expect(drawer).toHaveCount(0);
 
   const updated = await page.evaluate(async (id) => {
@@ -563,9 +664,9 @@ test('editing an item pipeline keeps its displayed custom output filename', asyn
   await waitForAllTerminal(page);
 });
 
-test('Work shows active lanes, sidebar badge and opens the URL-backed inspector drawer', async ({ page }) => {
+test('Jobs shows active lanes, sidebar badge and opens the URL-backed inspector drawer', async ({ page }) => {
   const state = await (await page.request.get('/api/state')).json();
-  const pipeline = state.pipelines.find((entry: { name: string }) => entry.name === 'Upscale');
+  const pipeline = state.pipelines.find((entry: { technical_name: string }) => entry.technical_name === 'Upscale');
   expect(pipeline).toBeTruthy();
   for (const [index, source] of ['sample.mkv', 'second.mkv', 'sample.mkv'].entries()) {
     const created = await page.request.post('/api/items', {
@@ -590,16 +691,16 @@ test('Work shows active lanes, sidebar badge and opens the URL-backed inspector 
   await expect(activeChip).toContainText(/[1-9]\d* active/);
   const workBadge = page
     .locator('.sidebar .nav-button')
-    .filter({ hasText: 'Work' })
+    .filter({ hasText: 'Jobs' })
     .locator('.nav-count');
   await expect(workBadge).toHaveText(/[1-9]\d*/);
 
-  // The active-work chip navigates back to Work from another surface.
+  // The active-jobs chip navigates back to Jobs from another surface.
   await nav(page, 'Media');
   await expect(page.getByRole('heading', { name: 'Media', exact: true })).toBeVisible();
   await activeChip.click();
   await expect(page).toHaveURL(/#\/work$/);
-  await expect(page.getByRole('heading', { name: 'Work', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Jobs', exact: true })).toBeVisible();
 
   const card = page.locator('.normal-lane .queue-card').first();
   await expect(card).toBeVisible();
@@ -649,23 +750,24 @@ test('topbar status popovers show schedule and worker details', async ({ page })
   );
 });
 
-test('topbar New work and library actions open prefilled work composer', async ({ page }) => {
+test('topbar New job and library actions open prefilled job composer', async ({ page }) => {
   await openApp(page);
-  await page.getByRole('button', { name: 'New work', exact: true }).click();
+  await page.getByRole('button', { name: 'New job', exact: true }).click();
   await expect(page).toHaveURL(/#\/work\?newJob=1/);
   const composer = page.locator('.work-composer-modal');
   await expect(composer).toBeVisible();
   await expect(composer.locator('.work-mode button.active')).toHaveText('Full run');
-  await composer.getByRole('button', { name: 'Close new work' }).click();
+  await composer.getByRole('button', { name: 'Close new job' }).click();
   await expect(composer).toHaveCount(0);
   await expect(page).not.toHaveURL(/newJob=1/);
+  await expect(page.locator('.new-trigger')).toBeFocused();
 
   await openMediaTab(page, 'Library');
   const picker = page.locator('.library-picker');
   await picker.getByText('sample.mkv', { exact: false }).click();
   const detailPanel = page.locator('.library-detail-panel');
   await expect(detailPanel).toContainText('sample.mkv');
-  await detailPanel.getByRole('button', { name: 'Preview clip' }).click();
+  await detailPanel.getByRole('button', { name: 'Preview', exact: true }).click();
   await expect(page).toHaveURL(/#\/media\/review\?newPreview=1/);
   await expect(page).toHaveURL(/previewSource=sample\.mkv/);
   await expect(composer).toBeVisible();
@@ -679,7 +781,7 @@ test('topbar New work and library actions open prefilled work composer', async (
   // Composer modal state and source prefill survive a reload via the hash route.
   await page.getByRole('tab', { name: /^Library/ }).click();
   await expect(detailPanel).toContainText('sample.mkv');
-  await detailPanel.getByRole('button', { name: 'Preview clip' }).click();
+  await detailPanel.getByRole('button', { name: 'Preview', exact: true }).click();
   await expect(composer).toBeVisible();
   await page.reload();
   await expect(page.getByRole('heading', { name: 'Media', exact: true })).toBeVisible();
@@ -690,7 +792,7 @@ test('topbar New work and library actions open prefilled work composer', async (
   await expect(composer).toBeVisible();
   await expect(composer.locator('.work-mode button.active')).toHaveText('Preview');
   await expect(composer.locator('.selected-source')).toContainText('sample.mkv');
-  await composer.getByRole('button', { name: 'Close new work' }).click();
+  await composer.getByRole('button', { name: 'Close new job' }).click();
   await expect(composer).toHaveCount(0);
 
   await page.getByRole('tab', { name: /^Library/ }).click();
@@ -704,17 +806,18 @@ test('topbar New work and library actions open prefilled work composer', async (
   await expect(composer).toBeVisible();
   await expect(composer.locator('.work-mode button.active')).toHaveText('Full run');
   await expect(composer.locator('.selected-source')).toContainText('sample.mkv');
-  await composer.getByRole('button', { name: 'Close new work' }).click();
+  await composer.getByRole('button', { name: 'Close new job' }).click();
   await expect(composer).toHaveCount(0);
   await expect(page).not.toHaveURL(/newJob=1/);
 });
 
-test('work composer toggles between full run and preview modes', async ({ page }) => {
+test('job composer toggles between full run and preview modes', async ({ page }) => {
   await openApp(page);
-  await page.getByRole('button', { name: 'New work', exact: true }).click();
+  await page.getByRole('button', { name: 'New job', exact: true }).click();
   await expect(page).toHaveURL(/#\/work\?newJob=1/);
   const composer = page.locator('.work-composer-modal');
   await expect(composer).toBeVisible();
+  await expect(composer.locator('.work-mode button.active')).toBeFocused();
   const modeGroup = composer.locator('.work-mode');
   await expect(modeGroup.locator('button.active')).toHaveText('Full run');
   await expect(
@@ -724,16 +827,31 @@ test('work composer toggles between full run and preview modes', async ({ page }
 
   await modeGroup.getByRole('button', { name: 'Preview', exact: true }).click();
   await expect(modeGroup.locator('button.active')).toHaveText('Preview');
+  await expect(page).toHaveURL(/newPreview=1/);
+  await expect(page).not.toHaveURL(/newJob=1/);
   await expect(composer.getByRole('heading', { name: 'Clip range', exact: true })).toBeVisible();
   await expect(composer.getByRole('heading', { name: 'Candidates', exact: true })).toBeVisible();
   await expect(composer.getByRole('button', { name: 'Create preview session' })).toBeVisible();
-  await expect(composer.getByRole('button', { name: '+ Template candidate' })).toBeVisible();
+  await expect(composer.getByRole('button', { name: '+ Pipeline candidate' })).toBeVisible();
   await expect(composer.getByRole('button', { name: '+ Custom candidate' })).toBeVisible();
 
-  await modeGroup.getByRole('button', { name: 'Full run', exact: true }).click();
-  await expect(modeGroup.locator('button.active')).toHaveText('Full run');
+  // The synced composer mode and source survive a refresh.
+  await page.reload();
+  await expect(composer).toBeVisible();
+  await expect(composer.locator('.work-mode button.active')).toHaveText('Preview');
+  await composer.locator('.library-picker').getByText('sample.mkv').click();
+  await expect(page).toHaveURL(/previewSource=sample\.mkv/);
+  await page.reload();
+  await expect(composer).toBeVisible();
+  await expect(composer.locator('.work-mode button.active')).toHaveText('Preview');
+  await expect(composer.locator('.selected-source')).toContainText('sample.mkv');
+
+  await composer.locator('.work-mode').getByRole('button', { name: 'Full run', exact: true }).click();
+  await expect(composer.locator('.work-mode button.active')).toHaveText('Full run');
+  await expect(page).toHaveURL(/newJob=1/);
+  await expect(page).toHaveURL(/jobSource=sample\.mkv/);
   await expect(composer.getByRole('button', { name: 'Start full run' })).toBeVisible();
-  await composer.getByRole('button', { name: 'Close new work' }).click();
+  await composer.getByRole('button', { name: 'Close new job' }).click();
   await expect(composer).toHaveCount(0);
   await expect(page).toHaveURL(/#\/work$/);
 });
@@ -757,6 +875,18 @@ test('library uploads a file into uploads and selects it', async ({ page }) => {
   expect(library.entries.map((entry: { name: string }) => entry.name)).toContain(
     'library-direct.mkv',
   );
+
+  await page.getByLabel('Upload filename (optional)').fill('library-named.mkv');
+  await page.locator('.library-upload-input').setInputFiles({
+    name: 'ignored-source-name.mkv',
+    mimeType: 'video/x-matroska',
+    buffer: sample,
+  });
+  await expect(page.locator('.library-detail-panel')).toContainText('uploads/library-named.mkv');
+  const namedLibrary = await (await page.request.get('/api/library?path=uploads')).json();
+  const namedEntries = namedLibrary.entries.map((entry: { name: string }) => entry.name);
+  expect(namedEntries).toContain('library-named.mkv');
+  expect(namedEntries).not.toContain('ignored-source-name.mkv');
 });
 
 test('settings form is locked while a save request is in flight', async ({ page }) => {
@@ -855,7 +985,7 @@ test('settings adds and removes weekly and one-off windows', async ({ page }) =>
   await expect(extraRow).toHaveCount(1);
   await expect(extraRow.locator('input[type="date"]')).toHaveCount(1);
   await expect(extraRow.locator('input[type="time"]')).toHaveCount(2);
-  await extraRow.locator('button[title="Remove extra window"]').click();
+  await extraRow.locator('button[title="Remove one-off window"]').click();
   await expect(extraRow).toHaveCount(0);
   await enable.uncheck();
   await expect(page.locator('.settings-save-bar')).toContainText('All changes saved');
@@ -863,7 +993,7 @@ test('settings adds and removes weekly and one-off windows', async ({ page }) =>
 
 test('add URL validation rejects an uppercase scheme consistently', async ({ page }) => {
   await openApp(page);
-  await page.getByRole('button', { name: 'New work', exact: true }).click();
+  await page.getByRole('button', { name: 'New job', exact: true }).click();
   const composer = page.locator('.work-composer-modal');
   await expect(composer).toBeVisible();
   await composer.getByRole('button', { name: 'URL', exact: true }).click();
@@ -904,10 +1034,10 @@ test('add URL validation rejects an uppercase scheme consistently', async ({ pag
 
 test('uploading a local file adds an item and stores it in uploads', async ({ page }) => {
   await openApp(page);
-  await page.getByRole('button', { name: 'New work', exact: true }).click();
+  await page.getByRole('button', { name: 'New job', exact: true }).click();
   const composer = page.locator('.work-composer-modal');
   await expect(composer).toBeVisible();
-  await composer.getByRole('button', { name: 'Upload file', exact: true }).click();
+  await composer.getByRole('button', { name: 'Upload', exact: true }).click();
   const fileInput = composer.locator('input[type="file"]');
 
   await fileInput.setInputFiles({
@@ -945,7 +1075,7 @@ test('uploading a local file adds an item and stores it in uploads', async ({ pa
 test('preview visual range selector updates timestamp and duration from source timeline', async ({ page }) => {
   await openApp(page);
   await openMediaTab(page, 'Review');
-  await page.getByRole('button', { name: '+ New preview session' }).click();
+  await page.getByRole('button', { name: '+ Create preview session' }).click();
   const composer = page.locator('.work-composer-modal');
   await expect(composer).toBeVisible();
   await composer.locator('.library-picker').getByText('sample.mkv').click();
@@ -991,21 +1121,21 @@ test('preview visual range selector updates timestamp and duration from source t
   expect(session).toBeTruthy();
   expect(session.timestamp).toBe(0.5);
   expect(session.duration).toBe(1);
-  await expect(page.locator('.preview-render-row .badge')).toHaveText('completed', {
+  await expect(page.locator('.preview-render-row .badge')).toHaveText('Completed', {
     timeout: 20_000,
   });
   page.once('dialog', (dialog) => dialog.accept());
-  await page.getByRole('button', { name: 'Delete session' }).click();
+  await page.getByRole('button', { name: 'Delete preview session' }).click();
   await expect(page.getByText('Preview session deleted.')).toBeVisible();
 });
 
 test('preview session can upload a source file', async ({ page }) => {
   await openApp(page);
   await openMediaTab(page, 'Review');
-  await page.getByRole('button', { name: '+ New preview session' }).click();
+  await page.getByRole('button', { name: '+ Create preview session' }).click();
   const composer = page.locator('.work-composer-modal');
   await expect(composer).toBeVisible();
-  await composer.getByRole('button', { name: 'Upload file', exact: true }).click();
+  await composer.getByRole('button', { name: 'Upload', exact: true }).click();
   const fileInput = composer.locator('input[type="file"]');
   const sample = fs.readFileSync(
     path.resolve(process.env.E2E_ROOT ?? '/tmp/opencode/enhancia-e2e-root', 'library/sample.mkv'),
@@ -1025,7 +1155,7 @@ test('preview session can upload a source file', async ({ page }) => {
   await composer.getByRole('button', { name: 'Create preview session' }).click();
   await expect(composer).toHaveCount(0);
   await expect(page.getByText('Preview session created.')).toBeVisible();
-  await expect(page.locator('.preview-render-row .badge')).toHaveText('completed', {
+  await expect(page.locator('.preview-render-row .badge')).toHaveText('Completed', {
     timeout: 20_000,
   });
   const state = await (await page.request.get('/api/state')).json();
@@ -1043,14 +1173,14 @@ test('preview session can upload a source file', async ({ page }) => {
     'preview-upload.mkv',
   );
   page.once('dialog', (dialog) => dialog.accept());
-  await page.getByRole('button', { name: 'Delete session' }).click();
+  await page.getByRole('button', { name: 'Delete preview session' }).click();
   await expect(page.getByText('Preview session deleted.')).toBeVisible();
 });
 
 test('preview session can download a source URL', async ({ page }) => {
   await openApp(page);
   await openMediaTab(page, 'Review');
-  await page.getByRole('button', { name: '+ New preview session' }).click();
+  await page.getByRole('button', { name: '+ Create preview session' }).click();
   const composer = page.locator('.work-composer-modal');
   await expect(composer).toBeVisible();
   await composer.getByRole('button', { name: 'URL', exact: true }).click();
@@ -1064,7 +1194,7 @@ test('preview session can download a source URL', async ({ page }) => {
   await composer.getByRole('button', { name: 'Create preview session' }).click();
   await expect(composer).toHaveCount(0);
   await expect(page.getByText('Preview session created.')).toBeVisible();
-  await expect(page.locator('.preview-render-row .badge')).toHaveText('completed', {
+  await expect(page.locator('.preview-render-row .badge')).toHaveText('Completed', {
     timeout: 20_000,
   });
   const state = await (await page.request.get('/api/state')).json();
@@ -1081,7 +1211,7 @@ test('preview session can download a source URL', async ({ page }) => {
     'preview-url-named.mkv',
   );
   page.once('dialog', (dialog) => dialog.accept());
-  await page.getByRole('button', { name: 'Delete session' }).click();
+  await page.getByRole('button', { name: 'Delete preview session' }).click();
   await expect(page.getByText('Preview session deleted.')).toBeVisible();
 });
 
@@ -1158,11 +1288,31 @@ test('mobile layout stays within the viewport with full-screen composer and popo
     expect(modalBox.height).toBeGreaterThanOrEqual(840);
   }
   expect(await noOverflow()).toBe(true);
-  await page.getByRole('button', { name: 'Close new work' }).click();
+  await modal.getByRole('button', { name: 'Jellyfin', exact: true }).click();
+  await expect(modal.locator('.jellyfin-picker')).toBeVisible();
+  await modal.locator('.jellyfin-entry', { hasText: 'Movie (2021)' }).click();
+  expect(await noOverflow()).toBe(true);
+  await page.getByRole('button', { name: 'Close new job' }).click();
   await expect(modal).toHaveCount(0);
 
   await openSetupTab(page, 'Schedule & Workers');
   await expect(page.locator('.settings-form')).toBeVisible();
+  await expect(page.locator('.settings-form')).toContainText('Jellyfin URL');
+  expect(await noOverflow()).toBe(true);
+
+  await openMediaTab(page, 'Library');
+  await page
+    .locator('.library-source-switch')
+    .getByRole('button', { name: 'Jellyfin', exact: true })
+    .click();
+  const mobileLibraryPicker = page.locator('.library-browser-panel .jellyfin-picker');
+  await expect(mobileLibraryPicker).toBeVisible();
+  const mobileJellyfinEntry = mobileLibraryPicker.locator('.jellyfin-entry', {
+    hasText: 'Movie (2021)',
+  });
+  await expect(mobileJellyfinEntry).toBeVisible();
+  await mobileJellyfinEntry.click();
+  await expect(page.locator('.library-detail-panel')).toContainText('Movie (2021).mkv');
   expect(await noOverflow()).toBe(true);
 
   await openMediaTab(page, 'Review');
@@ -1173,7 +1323,7 @@ test('mobile layout stays within the viewport with full-screen composer and popo
 test('mobile Review shows the player before candidates with full-screen comparison', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const state = await (await page.request.get('/api/state')).json();
-  const pipeline = state.pipelines.find((entry: { name: string }) => entry.name === 'Upscale');
+  const pipeline = state.pipelines.find((entry: { technical_name: string }) => entry.technical_name === 'Upscale');
   expect(pipeline).toBeTruthy();
   const created = await page.request.post('/api/previews/sessions', {
     data: {
@@ -1188,7 +1338,7 @@ test('mobile Review shows the player before candidates with full-screen comparis
 
   await page.goto(`/#/media/review?session=${session.id}`);
   await expect(page.getByRole('heading', { name: 'Media', exact: true })).toBeVisible();
-  await expect(page.locator('.preview-render-row .badge')).toHaveText('completed', {
+  await expect(page.locator('.preview-render-row .badge')).toHaveText('Completed', {
     timeout: 20_000,
   });
   await expect(page.locator('.review-viewer video')).toBeVisible({ timeout: 20_000 });
@@ -1217,6 +1367,133 @@ test('mobile Review shows the player before candidates with full-screen comparis
   await expect(modal).toHaveCount(0);
 
   page.once('dialog', (dialog) => dialog.accept());
-  await page.getByRole('button', { name: 'Delete session' }).click();
+  await page.getByRole('button', { name: 'Delete preview session' }).click();
   await expect(page.getByText('Preview session deleted.')).toBeVisible();
+});
+
+
+test('Jellyfin settings, browsing, full-run delivery and inspector status', async ({ page }) => {
+  await openApp(page);
+  await openSetupTab(page, 'Schedule & Workers');
+  const settingsForm = page.locator('.settings-form');
+  await expect(settingsForm).toContainText('Jellyfin');
+  await expect(settingsForm.getByLabel('Jellyfin URL')).toHaveValue(/^http:\/\/127\.0\.0\.1:/);
+  await expect(settingsForm.locator('input[type="password"]')).toHaveValue('');
+  await settingsForm.getByRole('button', { name: 'Test connection' }).click();
+  await expect(settingsForm).toContainText('Connected to Fake Jellyfin 12.4.0');
+  await expect(settingsForm).toContainText('plugin 1.2.0.0');
+
+  // Editing the URL keeps the explicit remove-key choice; Reset restores both fields.
+  const removeKey = settingsForm.getByLabel('Remove saved API key on save');
+  await removeKey.check();
+  await expect(settingsForm.getByRole('button', { name: 'Test connection' })).toBeDisabled();
+  await settingsForm.getByLabel('Jellyfin URL').fill('http://127.0.0.1:1');
+  await expect(removeKey).toBeChecked();
+  await settingsForm.getByRole('button', { name: 'Reset' }).click();
+  await expect(removeKey).not.toBeChecked();
+  await expect(settingsForm.getByLabel('Jellyfin URL')).toHaveValue(/^http:\/\/127\.0\.0\.1:/);
+  await expect(settingsForm.getByRole('button', { name: 'Test connection' })).toBeEnabled();
+
+  // The unified composer can browse Jellyfin libraries for both modes.
+  await page.getByRole('button', { name: 'New job', exact: true }).click();
+  const composer = page.locator('.work-composer-modal');
+  await expect(composer).toBeVisible();
+  await composer.getByRole('button', { name: 'Jellyfin', exact: true }).click();
+  const jellyfinPicker = composer.locator('.jellyfin-picker');
+  await expect(jellyfinPicker).toBeVisible();
+  const entry = jellyfinPicker.locator('.jellyfin-entry', { hasText: 'Movie (2021)' });
+  await expect(entry).toBeVisible();
+  await entry.click();
+  await expect(composer.locator('.selected-source')).toContainText('Movie (2021)');
+  await expect(composer.locator('.selected-source')).toContainText('Movie (2021).mkv');
+  await composer.locator('.work-mode').getByRole('button', { name: 'Preview' }).click();
+  await expect(composer.getByText('The Jellyfin item downloads first')).toBeVisible();
+  await composer.locator('.work-mode').getByRole('button', { name: 'Full run' }).click();
+  await expect(composer.locator('.output-preview')).toContainText('upscale/outputs/Movie (2021) - Enhanced (Upscale).mkv');
+  const renameOriginal = composer.getByLabel(/Keep the Jellyfin original as/);
+  await expect(renameOriginal).not.toBeChecked();
+  await expect(composer).toContainText('Movie (2021) - Original.mkv');
+  await composer.getByRole('button', { name: 'Start full run' }).click();
+  await expect(composer).toHaveCount(0);
+  await expect(page).toHaveURL(/#\/work$/);
+
+  const history = page.locator('.history-card', { hasText: 'Movie (2021)' }).first();
+  await expect(history).toBeVisible({ timeout: 20_000 });
+  await expect(history).toContainText('Jellyfin delivered', { timeout: 20_000 });
+  const delivered = path.resolve(
+    process.env.E2E_ROOT ?? '/tmp/opencode/enhancia-e2e-root',
+    'jellyfin-media/Movies/Movie (2021)/Movie (2021) - Enhanced (Upscale).mkv',
+  );
+  await expect.poll(() => fs.existsSync(delivered), { timeout: 20_000 }).toBe(true);
+
+  await history.locator('.history-open').click();
+  const drawer = page.locator('.inspector-drawer');
+  await expect(drawer).toBeVisible();
+  await expect(drawer).toContainText('Jellyfin delivery');
+  await expect(drawer).toContainText('Jellyfin delivered');
+  await expect(drawer).toContainText('Movie (2021) - Enhanced (Upscale).mkv');
+  await page.keyboard.press('Escape');
+  await expect(drawer).toHaveCount(0);
+
+  // Media Library can browse Jellyfin and restore the selected item after reload.
+  await openMediaTab(page, 'Library');
+  await page
+    .locator('.library-source-switch')
+    .getByRole('button', { name: 'Jellyfin', exact: true })
+    .click();
+  const libraryPicker = page.locator('.library-browser-panel .jellyfin-picker');
+  await expect(libraryPicker).toBeVisible();
+  await libraryPicker.locator('.jellyfin-entry', { hasText: 'Movie (2021)' }).click();
+  await expect(page.locator('.library-detail-panel')).toContainText('Movie (2021).mkv');
+  await expect(page).toHaveURL(/source=jellyfin/);
+  await expect(page).toHaveURL(/jfItem=/);
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Media', exact: true })).toBeVisible();
+  await expect(page.locator('.library-detail-panel')).toContainText('Movie (2021).mkv');
+
+  await page.locator('.library-detail-panel').getByRole('button', { name: 'Start full run' }).click();
+  const prefilled = page.locator('.work-composer-modal');
+  await expect(prefilled).toBeVisible();
+  await expect(
+    prefilled.locator('.modal-section .section-head .segmented button.active'),
+  ).toHaveText('Jellyfin');
+  await expect(prefilled.locator('.selected-source')).toContainText('Movie (2021).mkv');
+  await prefilled.getByRole('button', { name: 'Close new job' }).click();
+  await expect(prefilled).toHaveCount(0);
+});
+
+
+test('Jellyfin preview downloads source, renders and never delivers', async ({ page }) => {
+  await openApp(page);
+  const state = await (await page.request.get('/api/state')).json();
+  const pipeline = state.pipelines.find((entry: { technical_name: string }) => entry.technical_name === 'Upscale');
+  expect(pipeline).toBeTruthy();
+  const created = await page.request.post('/api/previews/sessions', {
+    data: {
+      source_jellyfin_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      timestamp: 0,
+      duration: 1,
+      candidates: [{ label: 'Jellyfin preview', pipeline_id: pipeline.id }],
+    },
+  });
+  expect(created.status()).toBe(201);
+  const session = await created.json();
+  await page.goto(`/#/media/review?session=${session.id}`);
+  await expect(page.locator('.preview-render-row .badge')).toHaveText('Completed', {
+    timeout: 20_000,
+  });
+  await expect(page.locator('.review-viewer video')).toBeVisible({ timeout: 20_000 });
+
+  const latest = await (await page.request.get('/api/state')).json();
+  const item = latest.items.find((entry: { session_id: string | null }) => entry.session_id === session.id);
+  expect(item).toBeTruthy();
+  expect(item.kind).toBe('preview');
+  expect(item.jellyfin_delivery_state).toBe('none');
+  expect(fs.existsSync(path.resolve(
+    process.env.E2E_ROOT ?? '/tmp/opencode/enhancia-e2e-root',
+    'jellyfin-media/Movies/Movie (2021)/Movie (2021) - Enhanced (Upscale) 2.mkv',
+  ))).toBe(false);
+
+  const removed = await page.request.delete(`/api/previews/sessions/${session.id}`);
+  expect(removed.status()).toBe(204);
 });

@@ -1,16 +1,19 @@
 <script lang="ts">
-  import { api, cleanStages } from '../api';
-  import { basename, formatBytes } from '../format';
-  import { navigate } from '../router';
+  import { onDestroy, onMount } from 'svelte';
+  import { api, candidatePayload } from '../api';
+  import { basename, formatBytes, pipelineLabel } from '../format';
+  import { jellyfinItemIdFromSource, jellyfinSource, navigate } from '../router';
   import { pendingPreviewSession } from '../stores';
   import type {
     AppState,
     CandidateDraft,
+    JellyfinItem,
     LibraryEntry,
     PreviewSession,
     StageSpec,
   } from '../types';
   import CandidateEditor from './CandidateEditor.svelte';
+  import JellyfinPicker from './JellyfinPicker.svelte';
   import LibraryPicker from './LibraryPicker.svelte';
   import Modal from './Modal.svelte';
   import SourceRangePicker from './SourceRangePicker.svelte';
@@ -18,21 +21,35 @@
   export let state: AppState;
   export let initialMode: 'full' | 'preview' = 'full';
   export let initialSource: string | null = null;
+  export let initialJellyfinLibrary = '';
   export let onClose: () => void;
 
+  const initialJellyfinId = jellyfinItemIdFromSource(initialSource);
+  const initialIsUrl = Boolean(initialSource && /^https?:\/\//i.test(initialSource));
   let mode: 'full' | 'preview' = initialMode;
-  let sourceMode: 'local' | 'upload' | 'url' = 'local';
-  let selectedFile: string | null = initialSource || null;
+  let sourceMode: 'local' | 'upload' | 'url' | 'jellyfin' = initialJellyfinId
+    ? 'jellyfin'
+    : initialIsUrl
+      ? 'url'
+      : 'local';
+  let selectedFile: string | null =
+    initialJellyfinId || initialIsUrl ? null : initialSource || null;
+  let selectedJellyfin: JellyfinItem | null = null;
+  let jellyfinSourceId = initialJellyfinId ?? '';
+  let jellyfinLibraryId = initialJellyfinLibrary;
+  let jellyfinLoading = false;
+  let jellyfinLoadToken = 0;
   let uploadFile: File | null = null;
   let uploadRel = '';
   let uploading = false;
   let uploadToken = 0;
   let fileInput: HTMLInputElement;
   let sourceName = '';
-  let url = '';
+  let url = initialIsUrl ? initialSource ?? '' : '';
   let pipelineId = '';
   let queue: 'normal' | 'priority' = 'normal';
   let outputName = '';
+  let jellyfinRenameOriginal = false;
   let timestamp = 0;
   let duration = 5;
   let draftKey = 0;
@@ -40,6 +57,29 @@
   let error = '';
   let message = '';
   let submitting = false;
+
+  onMount(() => {
+    if (!initialJellyfinId || !state.jellyfin.configured) return;
+    const token = ++jellyfinLoadToken;
+    jellyfinLoading = true;
+    api
+      .jellyfinItem(initialJellyfinId)
+      .then((item) => {
+        if (token !== jellyfinLoadToken) return;
+        selectedJellyfin = item;
+      })
+      .catch((exc) => {
+        if (token !== jellyfinLoadToken) return;
+        error = exc instanceof Error ? exc.message : String(exc);
+      })
+      .finally(() => {
+        if (token === jellyfinLoadToken) jellyfinLoading = false;
+      });
+  });
+
+  onDestroy(() => {
+    jellyfinLoadToken += 1;
+  });
 
   $: if (!pipelineId && state.pipelines.length > 0) pipelineId = state.pipelines[0].id;
   $: if (pipelineId && !state.pipelines.some((p) => p.id === pipelineId)) {
@@ -52,27 +92,43 @@
       : '';
   $: uploadStem =
     sourceMode === 'upload' && uploadFile ? uploadFile.name.replace(/\.mkv$/i, '') : '';
+  $: jellyfinStem =
+    sourceMode === 'jellyfin' && selectedJellyfin
+      ? selectedJellyfin.filename.replace(/\.mkv$/i, '')
+      : '';
   $: customSourceStem =
     sourceMode !== 'local' && sourceName.trim() && /\.mkv$/i.test(sourceName.trim())
       ? sourceName.trim().replace(/\.mkv$/i, '')
       : '';
-  $: sourceStem = customSourceStem || localStem || uploadStem;
+  $: sourceStem = customSourceStem || localStem || uploadStem || jellyfinStem;
+  $: enhancedSuffix = selectedPipeline
+    ? ` - Enhanced (${selectedPipeline.technical_name}).mkv`
+    : '';
   $: predictedOutput = selectedPipeline
     ? outputName.trim()
       ? `${selectedPipeline.slug}/outputs/${outputName.trim()}`
       : sourceStem
-        ? `${selectedPipeline.slug}/outputs/${sourceStem}.mkv`
+        ? `${selectedPipeline.slug}/outputs/${sourceStem}${enhancedSuffix}`
         : sourceMode === 'url'
-          ? `${selectedPipeline.slug}/outputs/<name from URL>.mkv`
-          : null
+          ? `${selectedPipeline.slug}/outputs/<name from URL>${enhancedSuffix}`
+          : sourceMode === 'jellyfin'
+            ? `${selectedPipeline.slug}/outputs/<Jellyfin filename>${enhancedSuffix}`
+            : null
     : null;
+  $: jellyfinStemPreview = selectedJellyfin
+    ? selectedJellyfin.canonical_stem ||
+      selectedJellyfin.filename.replace(/\.mkv$/i, '')
+    : '';
+  $: jellyfinOriginalPreview = `${jellyfinStemPreview || '<movie>'} - Original.mkv`;
   $: hasSource = sourceMode === 'local'
     ? Boolean(selectedFile)
     : sourceMode === 'upload'
       ? Boolean(uploadFile)
-      : url.trim().length > 0;
-  $: initialDir =
-    initialSource && initialSource.includes('/')
+      : sourceMode === 'jellyfin'
+        ? Boolean(state.jellyfin.configured && selectedJellyfin?.mkv)
+        : url.trim().length > 0;
+  const initialDir =
+    initialSource && !/^https?:\/\//i.test(initialSource) && initialSource.includes('/')
       ? initialSource.slice(0, initialSource.lastIndexOf('/'))
       : '';
   $: previewSourceRel =
@@ -81,7 +137,7 @@
   function blankCandidate(index: number): CandidateDraft {
     return {
       key: ++draftKey,
-      label: `Config ${index + 1}`,
+      label: `Candidate ${index + 1}`,
       mode: 'template',
       pipeline_id: state.pipelines[0]?.id ?? '',
       stages: [],
@@ -113,23 +169,89 @@
     candidates = candidates.filter((_, i) => i !== index);
   }
 
+  function routeSourceValue(): string | null {
+    if (sourceMode === 'local') return selectedFile;
+    if (sourceMode === 'url') return url.trim() || null;
+    if (sourceMode === 'jellyfin') {
+      if (selectedJellyfin) return jellyfinSource(selectedJellyfin.id);
+      if (jellyfinSourceId) return jellyfinSource(jellyfinSourceId);
+    }
+    return null;
+  }
+
+  function syncComposerRoute() {
+    const source = routeSourceValue();
+    navigate(
+      {
+        newJob: mode === 'full',
+        previewNew: mode === 'preview',
+        jobSource: source,
+        previewSource: source,
+        jellyfinLibrary: jellyfinLibraryId,
+      },
+      { replace: true },
+    );
+  }
+
   function setMode(next: 'full' | 'preview') {
     mode = next;
     error = '';
     message = '';
+    syncComposerRoute();
   }
 
-  function setSourceMode(next: 'local' | 'upload' | 'url') {
+  function setSourceMode(next: 'local' | 'upload' | 'url' | 'jellyfin') {
     sourceMode = next;
     sourceName = '';
     error = '';
     message = '';
+    syncComposerRoute();
+  }
+
+  function handleJellyfinSelect(item: JellyfinItem) {
+    jellyfinLoadToken += 1;
+    jellyfinLoading = false;
+    selectedJellyfin = item;
+    jellyfinSourceId = item.id;
+    error = '';
+    message = '';
+    syncComposerRoute();
+  }
+
+  function handleJellyfinLibraryChange(libraryId: string, userInitiated = false) {
+    jellyfinLibraryId = libraryId;
+    if (userInitiated) {
+      jellyfinLoadToken += 1;
+      jellyfinLoading = false;
+      selectedJellyfin = null;
+      jellyfinSourceId = '';
+      error = '';
+      message = '';
+    }
+    syncComposerRoute();
+  }
+
+  function handleUrlInput() {
+    if (sourceMode === 'url') syncComposerRoute();
+  }
+
+  function jellyfinSourceError(): string | null {
+    if (!state.jellyfin.configured) {
+      return 'Configure Jellyfin in Setup → Schedule & Workers first.';
+    }
+    if (!selectedJellyfin) return 'Select a Jellyfin item first.';
+    if (!selectedJellyfin.mkv) return 'Only MKV Jellyfin items can be processed.';
+    if (sourceName.trim() && !/\.mkv$/i.test(sourceName.trim())) {
+      return 'Source filename must end in .mkv.';
+    }
+    return null;
   }
 
   function pickFile(entry: LibraryEntry) {
     selectedFile = entry.relpath;
     error = '';
     message = '';
+    syncComposerRoute();
   }
 
   function handleFileChanged(oldRel: string, newRel: string | null) {
@@ -139,6 +261,7 @@
         error = 'The selected source file was deleted.';
         message = '';
       }
+      if (sourceMode === 'local') syncComposerRoute();
     }
     if (uploadRel === oldRel) uploadRel = newRel ?? '';
   }
@@ -200,15 +323,9 @@
     }
   }
 
-  function candidatePayload(candidate: CandidateDraft, fallbackLabel: string) {
-    const label = candidate.label.trim() || fallbackLabel;
-    if (candidate.mode === 'template') return { label, pipeline_id: candidate.pipeline_id };
-    return { label, stages: cleanStages(candidate.stages) as StageSpec[] };
-  }
-
   function payloadCandidates() {
     return candidates.map((candidate, index) =>
-      candidatePayload(candidate, `Config ${index + 1}`),
+      candidatePayload(candidate, `Candidate ${index + 1}`),
     );
   }
 
@@ -243,6 +360,13 @@
       error = 'Enter an http(s) URL.';
       return;
     }
+    if (sourceMode === 'jellyfin') {
+      const sourceError = jellyfinSourceError();
+      if (sourceError) {
+        error = sourceError;
+        return;
+      }
+    }
     if (
       sourceMode !== 'local' &&
       sourceName.trim() &&
@@ -260,6 +384,15 @@
           queue,
           outputName.trim() || undefined,
           sourceName.trim() || undefined,
+        );
+      } else if (sourceMode === 'jellyfin') {
+        await api.createItem(
+          { type: 'jellyfin', item_id: selectedJellyfin?.id ?? '' },
+          pipelineId,
+          queue,
+          outputName.trim() || undefined,
+          sourceName.trim() || undefined,
+          jellyfinRenameOriginal,
         );
       } else {
         await api.createItem(
@@ -324,6 +457,13 @@
         return;
       }
     }
+    if (sourceMode === 'jellyfin') {
+      const sourceError = jellyfinSourceError();
+      if (sourceError) {
+        error = sourceError;
+        return;
+      }
+    }
     if (candidates.length === 0) {
       error = 'Add at least one candidate configuration.';
       return;
@@ -342,6 +482,7 @@
       let sourcePayload: {
         source_relpath?: string;
         source_url?: string;
+        source_jellyfin_id?: string;
         source_name?: string;
       };
       if (wasUpload) {
@@ -349,6 +490,11 @@
       } else if (sourceMode === 'url') {
         sourcePayload = {
           source_url: url.trim(),
+          source_name: sourceName.trim() || undefined,
+        };
+      } else if (sourceMode === 'jellyfin') {
+        sourcePayload = {
+          source_jellyfin_id: selectedJellyfin?.id ?? '',
           source_name: sourceName.trim() || undefined,
         };
       } else {
@@ -384,14 +530,14 @@
 </script>
 
 <Modal
-  title="New work"
+  title="New job"
   description="Pick a source, choose what to run, and start. Source media is never modified."
-  closeLabel="Close new work"
+  closeLabel="Close new job"
   modalClass="modal-wide work-composer-modal"
   canClose={!submitting && !uploading}
   {onClose}
 >
-  <div class="segmented work-mode" role="group" aria-label="Work type">
+  <div class="segmented work-mode" role="group" aria-label="Job type">
     <button
       type="button"
       class:active={mode === 'full'}
@@ -419,14 +565,14 @@
           class:active={sourceMode === 'local'}
           onclick={() => setSourceMode('local')}
         >
-          Library file
+          Library
         </button>
         <button
           type="button"
           class:active={sourceMode === 'upload'}
           onclick={() => setSourceMode('upload')}
         >
-          Upload file
+          Upload
         </button>
         <button
           type="button"
@@ -434,6 +580,13 @@
           onclick={() => setSourceMode('url')}
         >
           URL
+        </button>
+        <button
+          type="button"
+          class:active={sourceMode === 'jellyfin'}
+          onclick={() => setSourceMode('jellyfin')}
+        >
+          Jellyfin
         </button>
       </div>
     </div>
@@ -500,13 +653,14 @@
           </button>
         </div>
       {/if}
-    {:else}
+    {:else if sourceMode === 'url'}
       <label class="field">
         <span class="option-label">Video URL</span>
         <input
           type="url"
           placeholder="https://example.com/video or a yt-dlp supported page"
           bind:value={url}
+          oninput={handleUrlInput}
           disabled={submitting || uploading}
         />
         <span class="option-help">
@@ -527,6 +681,87 @@
           the URL.
         </span>
       </label>
+    {:else}
+      {#if !state.jellyfin.configured}
+        <div class="inline-notice">
+          <p class="muted small">
+            Connect your Jellyfin server in Setup → Schedule &amp; Workers to browse its
+            libraries.
+          </p>
+          <button
+            type="button"
+            class="secondary small"
+            disabled={submitting || uploading}
+            onclick={() => {
+              onClose();
+              navigate({
+                view: 'setup',
+                setupTab: 'settings',
+                newJob: false,
+                previewNew: false,
+                jobSource: null,
+                previewSource: null,
+                compare: null,
+                itemId: null,
+              });
+            }}
+          >
+            Open Schedule &amp; Workers
+          </button>
+        </div>
+      {:else}
+        {#if jellyfinLoading}
+          <p class="muted small">Loading selected Jellyfin item…</p>
+        {:else if selectedJellyfin}
+          <p class="muted small selected-source">
+            Selected source: <code>{selectedJellyfin.label}</code> · <code>{selectedJellyfin.filename}</code>
+          </p>
+          {#if !selectedJellyfin.mkv}
+            <p class="error small">Only MKV Jellyfin items can be processed.</p>
+          {/if}
+        {:else}
+          <p class="muted small selected-source">No Jellyfin item selected.</p>
+        {/if}
+        <JellyfinPicker
+          selected={selectedJellyfin}
+          initialLibraryId={jellyfinLibraryId}
+          disabled={submitting || uploading}
+          onSelect={handleJellyfinSelect}
+          onLibraryChange={handleJellyfinLibraryChange}
+        />
+        <label class="field">
+          <span class="option-label">Source filename (optional)</span>
+          <input
+            type="text"
+            placeholder={selectedJellyfin?.filename ?? 'original Jellyfin filename.mkv'}
+            bind:value={sourceName}
+            disabled={submitting || uploading}
+          />
+          <span class="option-help">
+            Downloaded into jellyfin/&lt;name&gt;.mkv in the shared library. Must end in .mkv;
+            leave blank to keep the Jellyfin filename.
+          </span>
+        </label>
+        {#if mode === 'full' && selectedJellyfin?.mkv}
+          <label class="checkbox-field">
+            <input
+              type="checkbox"
+              bind:checked={jellyfinRenameOriginal}
+              disabled={submitting || uploading}
+            />
+            <span>
+              <strong>Keep the Jellyfin original as <code>{jellyfinOriginalPreview}</code></strong>
+              <span class="option-help">
+                Delivery renames the existing Jellyfin file to this name and stores the enhanced
+                version beside it as <code>{jellyfinStemPreview || '<movie>'} - Enhanced ({selectedPipeline?.technical_name ?? '<technical name>'}).mkv</code>,
+                preserving the Jellyfin item metadata and versions.
+              </span>
+            </span>
+          </label>
+        {:else if sourceMode === 'jellyfin' && mode === 'preview'}
+          <p class="muted small">Previews never rename or deliver files back to Jellyfin.</p>
+        {/if}
+      {/if}
     {/if}
   </section>
 
@@ -540,13 +775,14 @@
           <span class="option-label">Pipeline</span>
           <select bind:value={pipelineId} disabled={submitting}>
             {#each state.pipelines as pipeline}
-              <option value={pipeline.id}>{pipeline.name}</option>
+              <option value={pipeline.id}>{pipelineLabel(pipeline)}</option>
             {/each}
           </select>
           {#if selectedPipeline}
             <span class="option-help">
               {selectedPipeline.stages.map((stage) => stage.worker).join(' → ')} · output folder
-              <code>{selectedPipeline.slug}/outputs/</code>
+              <code>{selectedPipeline.slug}/outputs/</code> · suffix
+              <code> - Enhanced ({selectedPipeline.technical_name}).mkv</code>
             </span>
           {/if}
         </label>
@@ -557,7 +793,7 @@
             <option value="priority">Priority</option>
           </select>
           <span class="option-help">
-            Priority items preempt normal work at the next checkpoint.
+            Priority jobs preempt normal jobs at the next checkpoint.
           </span>
         </label>
         <label class="field">
@@ -569,7 +805,8 @@
             disabled={submitting}
           />
           <span class="option-help">
-            Must end in .mkv and stay inside the pipeline's outputs folder.
+            Replaces the default <code> - Enhanced (technical name)</code> suffix. Must end in
+            .mkv and stay inside the pipeline's outputs folder.
           </span>
         </label>
       </div>
@@ -630,6 +867,11 @@
           <p class="muted small">
             The URL downloads first; the clip range is applied after the download completes.
           </p>
+        {:else if sourceMode === 'jellyfin'}
+          <p class="muted small">
+            The Jellyfin item downloads first; the clip range is applied after the download
+            completes.
+          </p>
         {/if}
       {/if}
     </section>
@@ -655,7 +897,7 @@
           disabled={submitting}
           onclick={() => addCandidate('template')}
         >
-          + Template candidate
+          + Pipeline candidate
         </button>
         <button
           type="button"
@@ -734,6 +976,22 @@
 
   .selected-file {
     margin: 0;
+  }
+
+  .inline-notice {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    padding: 0.55rem 0.65rem;
+    background: var(--surface-inset);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-sm);
+  }
+
+  .inline-notice p {
+    margin: 0;
+    flex: 1 1 200px;
   }
 
   .output-preview {

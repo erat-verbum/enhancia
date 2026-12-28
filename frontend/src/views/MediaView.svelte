@@ -13,7 +13,7 @@
 <div class="page media-page">
   <PageHeader
     title="Media"
-    description="Browse shared library sources and review preview renders."
+    description="Browse library sources and review preview renders."
   />
 
   <div class="segmented media-tabs" role="tablist" aria-label="Media">

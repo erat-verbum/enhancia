@@ -3,11 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .actions import Action, ActionResult
 from .engine import Engine
+from .jellyfin import (
+    JellyfinError,
+    JellyfinRejected,
+    JellyfinService,
+    JellyfinUnreachable,
+)
 from .media import MediaError, MediaTools
 from .workers import (
     WorkerCapabilityMissing,
@@ -18,6 +25,7 @@ from .workers import (
 from .workerspec import WORKER_IDS
 
 log = logging.getLogger("enhancia.runtime")
+CONTROL_ACTION_KINDS = {"suspend", "resume", "cancel"}
 
 
 class Runtime:
@@ -29,10 +37,12 @@ class Runtime:
         workers: WorkerClient,
         media: MediaTools,
         tick_interval: float = 0.25,
+        jellyfin: JellyfinService | None = None,
     ):
         self.engine = engine
         self.workers = workers
         self.media = media
+        self.jellyfin = jellyfin
         self.tick_interval = tick_interval
         self._queue: asyncio.Queue[tuple[Any, ...]] = asyncio.Queue()
         self._inflight: dict[tuple[Any, ...], asyncio.Task[None]] = {}
@@ -65,7 +75,7 @@ class Runtime:
         while True:
             try:
                 message = await asyncio.wait_for(self._queue.get(), timeout=self.tick_interval)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 message = None
             if message is not None:
                 if message[0] == "stop":
@@ -88,7 +98,7 @@ class Runtime:
             _, method, args, kwargs, future = message
             try:
                 value = method(*args, **kwargs)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 if not future.done():
                     future.set_exception(exc)
             else:
@@ -114,6 +124,12 @@ class Runtime:
                 self.engine.handle_preview_download_progress(session_id, percent)
             except Exception:
                 log.exception("error updating preview download progress")
+        elif kind == "jellyfin_upload_progress":
+            _, item_id, percent = message
+            try:
+                self.engine.handle_jellyfin_upload_progress(item_id, percent)
+            except Exception:
+                log.exception("error updating Jellyfin upload progress")
 
     def _launch(self, action: Action) -> None:
         if action.kind in ("stop_download", "stop_preview_download"):
@@ -125,6 +141,13 @@ class Runtime:
             if task is not None:
                 task.cancel()
             return
+        if action.kind in CONTROL_ACTION_KINDS:
+            # A newer control attempt supersedes an older (possibly stalled) request.
+            prefix = action.key[:3]
+            for key, existing in list(self._inflight.items()):
+                if key != action.key and len(key) >= 3 and key[:3] == prefix:
+                    self._inflight.pop(key, None)
+                    existing.cancel()
         if action.key in self._inflight:
             return
         task = asyncio.create_task(self._runner(action))
@@ -147,6 +170,12 @@ class Runtime:
             result = ActionResult(ok=False, error=str(exc), error_kind="capability")
         except WorkerRejected as exc:
             result = ActionResult(ok=False, error=str(exc), error_kind="rejected")
+        except JellyfinUnreachable as exc:
+            result = ActionResult(ok=False, error=str(exc), error_kind="unreachable")
+        except JellyfinRejected as exc:
+            result = ActionResult(ok=False, error=str(exc), error_kind="rejected")
+        except JellyfinError as exc:
+            result = ActionResult(ok=False, error=str(exc), error_kind="other")
         except asyncio.CancelledError:
             result = ActionResult(ok=False, error="cancelled", error_kind="cancelled")
         except MediaError as exc:
@@ -229,7 +258,18 @@ class Runtime:
             def progress(percent: float) -> None:
                 self._queue.put_nowait(("download_progress", item_id, percent))
 
-            await self.media.download(payload["url"], Path(payload["dest"]), progress)
+            if payload.get("jellyfin_item_id"):
+                if self.jellyfin is None:
+                    raise RuntimeError("Jellyfin service is not configured")
+                download_id = (
+                    payload.get("jellyfin_source_id")
+                    or payload["jellyfin_item_id"]
+                )
+                await self.jellyfin.download_item(
+                    download_id, Path(payload["dest"]), progress
+                )
+            else:
+                await self.media.download(payload["url"], Path(payload["dest"]), progress)
             return True
         if kind == "start_preview_download":
             session_id = payload["session_id"]
@@ -237,8 +277,39 @@ class Runtime:
             def preview_progress(percent: float) -> None:
                 self._queue.put_nowait(("preview_download_progress", session_id, percent))
 
-            await self.media.download(payload["url"], Path(payload["dest"]), preview_progress)
+            if payload.get("jellyfin_item_id"):
+                if self.jellyfin is None:
+                    raise RuntimeError("Jellyfin service is not configured")
+                download_id = (
+                    payload.get("jellyfin_source_id")
+                    or payload["jellyfin_item_id"]
+                )
+                await self.jellyfin.download_item(
+                    download_id, Path(payload["dest"]), preview_progress
+                )
+            else:
+                await self.media.download(
+                    payload["url"], Path(payload["dest"]), preview_progress
+                )
             return True
+        if kind == "jellyfin_upload":
+            if self.jellyfin is None:
+                raise RuntimeError("Jellyfin service is not configured")
+            item_id = payload["item_id"]
+
+            def upload_progress(percent: float) -> None:
+                self._queue.put_nowait(("jellyfin_upload_progress", item_id, percent))
+
+            return await self.jellyfin.upload_output(
+                base_url=payload["base_url"],
+                api_key=payload["api_key"],
+                item_id=payload["jellyfin_item_id"],
+                filename=payload["filename"],
+                upload_id=payload["upload_id"],
+                output_path=Path(payload["output_path"]),
+                progress=upload_progress,
+                original_filename=payload.get("original_filename"),
+            )
         raise RuntimeError(f"unknown action kind: {kind}")
 
 
@@ -259,7 +330,7 @@ class HealthChecker:
         async def check(worker_id: str) -> bool:
             try:
                 return await self.workers.health(urls[worker_id])
-            except Exception:
+            except Exception:  # noqa: BLE001
                 return False
 
         results = await asyncio.gather(*(check(worker_id) for worker_id in WORKER_IDS))

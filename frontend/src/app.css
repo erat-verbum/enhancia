@@ -862,6 +862,7 @@ input[type='range'] {
 
 .segmented {
   display: inline-flex;
+  flex-wrap: wrap;
   background: var(--surface-inset);
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
@@ -1088,7 +1089,6 @@ input[type='range'] {
   font-size: 0.7rem;
   font-weight: 650;
   letter-spacing: 0.01em;
-  text-transform: capitalize;
   white-space: nowrap;
   border: 1px solid transparent;
 }
@@ -1100,14 +1100,18 @@ input[type='range'] {
 }
 
 .status-downloading,
-.status-running {
+.status-running,
+.status-submitting,
+.status-resuming {
   background: var(--accent-soft);
   color: #a9cbff;
 }
 
 .status-preempted,
 .status-suspending,
-.status-waiting_schedule {
+.status-waiting_schedule,
+.status-reconciling,
+.status-cancelling {
   background: var(--warning-soft);
   color: #f0c98a;
 }
@@ -1224,10 +1228,6 @@ input[type='range'] {
   border-color: rgba(91, 157, 255, 0.45);
 }
 
-.queue-card.drag-over {
-  border-color: var(--accent);
-}
-
 .card-title {
   display: flex;
   flex-wrap: wrap;
@@ -1261,17 +1261,6 @@ input[type='range'] {
   gap: 0.3rem 0.65rem;
   color: var(--text-muted);
   font-size: 0.82rem;
-}
-
-.card-meta.small {
-  font-size: 0.76rem;
-  flex-wrap: nowrap;
-  gap: 0.5rem;
-}
-
-.card-meta.small span {
-  flex: 1;
-  min-width: 0;
 }
 
 /* History */
@@ -2243,4 +2232,24 @@ button.active-tool {
 
 .inspector-section .form-grid {
   margin-bottom: 0.1rem;
+}
+
+
+/* Jellyfin delivery badges in the inspector */
+
+.badge.jellyfin-scheduled,
+.badge.jellyfin-pending,
+.badge.jellyfin-uploading {
+  color: #f0cf8a;
+  border-color: rgba(240, 207, 138, 0.35);
+}
+
+.badge.jellyfin-delivered {
+  color: #8fd6a8;
+  border-color: rgba(105, 200, 140, 0.35);
+}
+
+.badge.jellyfin-failed {
+  color: #f09090;
+  border-color: rgba(226, 100, 100, 0.45);
 }

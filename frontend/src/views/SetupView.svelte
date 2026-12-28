@@ -13,7 +13,7 @@
 <div class="page setup-page">
   <PageHeader
     title="Setup"
-    description="Pipeline templates, workers and the normal-queue schedule."
+    description="Pipelines, workers and the normal-queue schedule."
   />
 
   <div class="segmented setup-tabs" role="tablist" aria-label="Setup">

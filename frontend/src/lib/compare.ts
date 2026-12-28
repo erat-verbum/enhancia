@@ -1,4 +1,4 @@
-import { basename, formatClock } from './format';
+import { basename, formatClock, pipelineTechnicalName } from './format';
 import type { AppState, Item } from './types';
 
 export interface CompareOption {
@@ -9,9 +9,9 @@ export interface CompareOption {
 }
 
 export function pipelineDisplayName(item: Item): string {
-  return item.pipeline_snapshot.pipeline_id
-    ? item.pipeline_snapshot.name
-    : 'Custom configuration';
+  if (!item.pipeline_snapshot.pipeline_id) return 'Custom stages';
+  const snapshot = item.pipeline_snapshot;
+  return snapshot.display_name?.trim() || pipelineTechnicalName(snapshot);
 }
 
 export function buildCompareOptions(state: AppState): CompareOption[] {
@@ -24,7 +24,10 @@ export function buildCompareOptions(state: AppState): CompareOption[] {
     entries.push({ key, relpath, label, offset });
   };
   for (const session of state.preview_sessions) {
-    if (!session.source_url || session.clip_status === 'ready') {
+    if (
+      (!session.source_url && !session.source_jellyfin_id) ||
+      session.clip_status === 'ready'
+    ) {
       add(
         session.source_relpath,
         `Source @ ${formatClock(session.timestamp)} — ${basename(session.source_relpath)}`,
@@ -36,14 +39,16 @@ export function buildCompareOptions(state: AppState): CompareOption[] {
       if (item && item.status === 'completed') {
         add(
           item.output_relpath,
-          `Preview: ${candidate.label} — ${pipelineDisplayName(item)}`,
+          `Preview render: ${candidate.label} — ${pipelineDisplayName(item)}`,
           0,
         );
       }
     }
   }
   for (const item of state.items.filter((entry) => entry.kind === 'full')) {
-    add(item.source_relpath, `Source — ${item.label}`, 0);
+    if (item.status !== 'downloading') {
+      add(item.source_relpath, `Source — ${item.label}`, 0);
+    }
     if (item.status === 'completed') {
       add(
         item.output_relpath,

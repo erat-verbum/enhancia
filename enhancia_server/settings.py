@@ -6,6 +6,7 @@ import math
 from typing import Any
 from urllib.parse import urlsplit
 
+from .jellyfin import validate_api_key, validate_url
 from .timewindows import parse_schedule
 from .workerspec import WORKER_IDS, default_worker_urls
 
@@ -17,11 +18,23 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "extra_windows": [],
     "inter_stage_delay_seconds": 60.0,
     "workers": default_worker_urls(),
+    "jellyfin": {"url": "", "api_key": ""},
 }
 
 
 def default_settings() -> dict[str, Any]:
     return copy.deepcopy(DEFAULT_SETTINGS)
+
+
+def public_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """Return a settings copy safe to send to the browser (Jellyfin key redacted)."""
+    jellyfin = settings.get("jellyfin")
+    if not isinstance(jellyfin, dict):
+        jellyfin = {}
+    return {
+        **settings,
+        "jellyfin": {"url": str(jellyfin.get("url") or ""), "api_key": ""},
+    }
 
 
 def _require_str(value: Any, label: str) -> str:
@@ -84,6 +97,20 @@ def normalize_settings(raw: Any) -> dict[str, Any]:
             raise ValueError(f"worker URL for {worker_id} must be an http(s) URL")
         normalized_workers[worker_id] = stripped.rstrip("/")
     result["workers"] = normalized_workers
+
+    jellyfin = result["jellyfin"]
+    if not isinstance(jellyfin, dict):
+        raise ValueError("jellyfin must be an object")
+    unknown = set(jellyfin) - {"url", "api_key", "clear_api_key"}
+    if unknown:
+        raise ValueError(f"unknown Jellyfin setting(s): {', '.join(sorted(unknown))}")
+    clear_key = jellyfin.get("clear_api_key", False)
+    if not isinstance(clear_key, bool):
+        raise ValueError("clear_api_key must be a boolean")
+    result["jellyfin"] = {
+        "url": validate_url(jellyfin.get("url", "")),
+        "api_key": validate_api_key(jellyfin.get("api_key", "")),
+    }
 
     if not isinstance(result["weekly_windows"], list):
         raise ValueError("weekly_windows must be a list")

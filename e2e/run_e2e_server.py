@@ -21,7 +21,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from enhancia_server.api import create_app
 from enhancia_server.config import Config
 from enhancia_server.workerspec import WORKER_IDS
+from tests.fake_jellyfin import FakeJellyfin
 
+E2E_JELLYFIN_LIBRARY_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+E2E_JELLYFIN_ITEM_ID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 class AutoWorker:
     """Fake worker that copies input to output after a short delay."""
@@ -235,6 +238,21 @@ def main() -> None:
     library.mkdir(parents=True)
     make_sample(library / "sample.mkv")
     (library / "second.mkv").write_bytes((library / "sample.mkv").read_bytes())
+
+    jellyfin_media = root / "jellyfin-media"
+    movie_dir = jellyfin_media / "Movies" / "Movie (2021)"
+    movie_dir.mkdir(parents=True)
+    movie_file = movie_dir / "Movie (2021).mkv"
+    shutil.copyfile(library / "sample.mkv", movie_file)
+    fake_jellyfin = FakeJellyfin(jellyfin_media, api_key="e2e-jellyfin-key")
+    fake_jellyfin.add_library(E2E_JELLYFIN_LIBRARY_ID, "Movies")
+    fake_jellyfin.add_item(
+        E2E_JELLYFIN_ITEM_ID,
+        movie_file,
+        name="Movie",
+        ProductionYear=2021,
+    )
+
     fake_ytdlp = root / "fake_ytdlp.py"
     make_fake_ytdlp(fake_ytdlp, library / "sample.mkv")
 
@@ -251,6 +269,10 @@ def main() -> None:
     settings = engine.get_settings()
     settings["workers"] = {wid: workers[wid].url for wid in WORKER_IDS}
     settings["inter_stage_delay_seconds"] = 0
+    settings["jellyfin"] = {
+        "url": fake_jellyfin.url,
+        "api_key": "e2e-jellyfin-key",
+    }
     engine.update_settings(settings)
     engine.create_pipeline("Upscale", [{"worker": "realviformer", "options": {}}])
     engine.create_pipeline(
@@ -263,6 +285,7 @@ def main() -> None:
     try:
         uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
     finally:
+        fake_jellyfin.stop()
         for worker in workers.values():
             worker.server.shutdown()
             worker.server.server_close()

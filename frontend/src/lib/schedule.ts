@@ -1,6 +1,5 @@
+import { DAY_LABELS } from './format';
 import type { ExtraWindow, Settings, WeeklyWindow } from './types';
-
-export const DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 export type ScheduleTone = 'off' | 'open' | 'closed' | 'warn';
 
@@ -242,7 +241,7 @@ export function describeSchedule(settings: Settings, now = new Date()): Schedule
     return {
       tone: 'closed',
       label: 'Closed now',
-      detail: `No opening in the next ${settings.timezone} week.`,
+      detail: `No window opens in the next week (${settings.timezone}).`,
     };
   }
   const range = next.range.start < next.range.end
@@ -251,6 +250,6 @@ export function describeSchedule(settings: Settings, now = new Date()): Schedule
   return {
     tone: 'closed',
     label: 'Closed now',
-    detail: `Next opens ${next.dayLabel} at ${next.range.startLabel} (${range}, ${settings.timezone}).`,
+    detail: `Next window opens ${next.dayLabel} at ${next.range.startLabel} (${range}, ${settings.timezone}).`,
   };
 }

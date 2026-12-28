@@ -1,11 +1,19 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { get } from 'svelte/store';
-  import { api, cleanStages } from '../lib/api';
+  import { api, candidatePayload } from '../lib/api';
   import { buildCompareOptions, pipelineDisplayName } from '../lib/compare';
   import CandidateEditor from '../lib/components/CandidateEditor.svelte';
   import WorkRow from '../lib/components/WorkRow.svelte';
-  import { basename, formatClock, isTerminal, statusLabel } from '../lib/format';
+  import {
+    basename,
+    clipBadgeClass,
+    clipStatusText,
+    formatClock,
+    isTerminal,
+    pipelineLabel,
+    statusLabel,
+  } from '../lib/format';
   import { navigate, route } from '../lib/router';
   import { openCompare, pendingPreviewSession } from '../lib/stores';
   import type {
@@ -14,7 +22,6 @@
     CandidateDraft,
     Item,
     PreviewSession,
-    StageSpec,
   } from '../lib/types';
 
   export let state: AppState;
@@ -94,13 +101,20 @@
       ? (sessionItems.find((item) => item.id === viewerKey) ?? null)
       : null;
   $: viewerIsOriginal = viewerKey === '__original__';
-  $: viewerPath = !selectedSession
-    ? ''
-    : viewerIsOriginal
-      ? selectedSession.source_relpath
-      : viewerItem?.status === 'completed'
-        ? viewerItem.output_relpath
-        : '';
+  $: sourceReadyForViewer =
+    Boolean(selectedSession) &&
+    (!(selectedSession?.source_url || selectedSession?.source_jellyfin_id) ||
+      !['download_pending', 'downloading', 'failed'].includes(
+        selectedSession?.clip_status ?? '',
+      ));
+  $: viewerPath =
+    !selectedSession || !sourceReadyForViewer
+      ? ''
+      : viewerIsOriginal
+        ? selectedSession.source_relpath
+        : viewerItem?.status === 'completed'
+          ? viewerItem.output_relpath
+          : '';
   $: viewerOffset = selectedSession && viewerIsOriginal ? selectedSession.timestamp : 0;
   $: viewerDuration = selectedSession ? selectedSession.duration : 0;
   $: viewerRequestKey =
@@ -164,7 +178,7 @@
   function blankExtraCandidate(): CandidateDraft {
     return {
       key: ++draftKey,
-      label: 'Extra configuration',
+      label: 'Extra candidate',
       mode: 'template',
       pipeline_id: state.pipelines[0]?.id ?? '',
       stages: [],
@@ -184,12 +198,6 @@
       compare: null,
       itemId: null,
     });
-  }
-
-  function candidatePayload(candidate: CandidateDraft, fallbackLabel: string) {
-    const label = candidate.label.trim() || fallbackLabel;
-    if (candidate.mode === 'template') return { label, pipeline_id: candidate.pipeline_id };
-    return { label, stages: cleanStages(candidate.stages) as StageSpec[] };
   }
 
   function selectSession(session: PreviewSession) {
@@ -237,7 +245,7 @@
     const menu: ActionMenuItem[] = [];
     if (item.can_cancel) {
       menu.push({
-        label: 'Cancel render',
+        label: 'Cancel',
         danger: true,
         onSelect: () => cancelRender(item),
       });
@@ -249,14 +257,14 @@
     if (!selectedSession || addingExtra) return;
     extraError = '';
     if (extraCandidate.mode === 'template' && !extraCandidate.pipeline_id) {
-      extraError = 'Choose a pipeline template.';
+      extraError = 'Choose a pipeline.';
       return;
     }
     addingExtra = true;
     try {
       await api.addPreviewCandidate(
         selectedSession.id,
-        candidatePayload(extraCandidate, 'Extra configuration'),
+        candidatePayload(extraCandidate, 'Extra candidate'),
       );
       extraCandidate = blankExtraCandidate();
     } catch (exc) {
@@ -296,9 +304,13 @@
   function compareCurrent() {
     if (!selectedSession) return;
     error = '';
+    if (viewerIsOriginal && !sourceReadyForViewer) {
+      error = 'Wait for the source download to finish before comparing.';
+      return;
+    }
     const original = {
       relpath: selectedSession.source_relpath,
-      label: `Original (${basename(selectedSession.source_relpath)})`,
+      label: `Source (${basename(selectedSession.source_relpath)})`,
       offset: selectedSession.timestamp,
     };
     const candidate =
@@ -339,24 +351,6 @@
     });
   }
 
-  function clipBadgeClass(status: PreviewSession['clip_status']): string {
-    if (status === 'ready') return 'status-completed';
-    if (status === 'failed') return 'status-failed';
-    if (status === 'downloading' || status === 'preparing') return 'status-running';
-    return 'status-queued';
-  }
-
-  function clipStatusText(session: PreviewSession): string {
-    if (session.clip_status === 'downloading') {
-      return `downloading ${Math.round(session.download_progress)}%`;
-    }
-    if (session.clip_status === 'download_pending') return 'download queued';
-    if (session.clip_status === 'ready' || session.clip_status === 'failed') {
-      return session.clip_status;
-    }
-    return `${statusLabel(session.clip_status)}…`;
-  }
-
   function sessionOptionLabel(session: PreviewSession): string {
     return `${basename(session.source_relpath)} · ${clipStatusText(session)} · @ ${formatClock(
       session.timestamp,
@@ -371,7 +365,7 @@
     <div class="review-toolbar">
       {#if liveSessions.length > 1}
         <label class="inline-field review-session-picker">
-          Session
+          Preview session
           <select
             value={selectedSession?.id ?? ''}
             onchange={(event) => selectSessionById(event.currentTarget.value)}
@@ -385,7 +379,7 @@
         <span class="muted small">1 preview session</span>
       {/if}
       <button type="button" class="primary small" onclick={openComposer}>
-        + New preview session
+        + Create preview session
       </button>
     </div>
   {/if}
@@ -407,7 +401,7 @@
           class="danger small"
           onclick={() => deleteSession(selectedSession)}
         >
-          Delete session
+          Delete preview session
         </button>
       </div>
       <div class="session-meta">
@@ -439,7 +433,7 @@
       <div class="review-body">
         <div class="review-navigator">
           <div class="section-head">
-            <h3>Candidates</h3>
+            <h3>Renders</h3>
             <span class="muted small">{sessionItems.length} configured</span>
           </div>
           <div class="review-list">
@@ -449,7 +443,7 @@
               class:active={viewerKey === '__original__'}
               onclick={() => selectViewer('__original__')}
             >
-              <strong class="truncate">Original source</strong>
+              <strong class="truncate">Source</strong>
               <span class="muted small truncate">
                 {formatClock(selectedSession.timestamp)} · {selectedSession.duration}s
               </span>
@@ -457,7 +451,7 @@
             {#if sessionItems.length === 0}
               <div class="empty-state compact">
                 <strong>No renders yet</strong>
-                <p>Add a candidate configuration to render it in this session.</p>
+                <p>Add a candidate to render it in this session.</p>
               </div>
             {:else}
               {#each sessionItems as item (item.id)}
@@ -502,7 +496,7 @@
           <div class="review-stage-head">
             <div class="review-stage-title">
               <strong>
-                {viewerIsOriginal ? 'Original source' : viewerItem?.label ?? 'Select a render'}
+                {viewerIsOriginal ? 'Source' : viewerItem?.label ?? 'Select a preview render'}
               </strong>
               {#if viewerIsOriginal}
                 <span class="muted small">
@@ -510,14 +504,16 @@
                 </span>
               {:else if viewerItem}
                 <span class="muted small">
-                  {statusLabel(viewerItem.status)} · {viewerItem.pipeline_snapshot.name}
+                  {statusLabel(viewerItem.status)} · {pipelineLabel(viewerItem.pipeline_snapshot)}
                 </span>
               {/if}
             </div>
             <button
               type="button"
               class="secondary small"
-              disabled={viewerLoading || (!completedItems.length && compareEntries.length < 2)}
+              disabled={viewerLoading ||
+                (viewerIsOriginal && !sourceReadyForViewer) ||
+                (!completedItems.length && compareEntries.length < 2)}
               onclick={compareCurrent}
             >
               Compare
@@ -544,12 +540,18 @@
               {/key}
             {:else if viewerItem && viewerItem.status !== 'completed'}
               <div class="review-viewer-placeholder">
-                Render is {statusLabel(viewerItem.status)}. The preview video is available once
-                it completes.
+                Preview render status: {statusLabel(viewerItem.status)}. The preview video is
+                available once it completes.
+              </div>
+            {:else if selectedSession && viewerIsOriginal && !sourceReadyForViewer}
+              <div class="review-viewer-placeholder">
+                {selectedSession.clip_status === 'failed'
+                  ? 'The source download failed.'
+                  : 'Waiting for the source download…'}
               </div>
             {:else}
               <div class="review-viewer-placeholder">
-                Select a completed render or the original source to preview.
+                Select a completed render or the source to preview.
               </div>
             {/if}
           </div>
@@ -562,7 +564,7 @@
         <strong>No preview sessions yet</strong>
         <p>Create a preview session to render pipeline candidates and compare them here.</p>
         <button type="button" class="primary small" onclick={openComposer}>
-          + New preview session
+          + Create preview session
         </button>
       </div>
     </section>

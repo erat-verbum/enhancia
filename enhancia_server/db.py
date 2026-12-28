@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any
 
 MIGRATIONS: list[list[str]] = [
     [
@@ -76,6 +77,51 @@ MIGRATIONS: list[list[str]] = [
         "ALTER TABLE preview_sessions ADD COLUMN source_url TEXT",
         "ALTER TABLE preview_sessions ADD COLUMN download_progress REAL NOT NULL DEFAULT 0",
     ],
+    [
+        "ALTER TABLE preview_sessions ADD COLUMN source_jellyfin_id TEXT",
+        "ALTER TABLE items ADD COLUMN jellyfin_item_id TEXT",
+        "ALTER TABLE items ADD COLUMN jellyfin_source_name TEXT",
+        "ALTER TABLE items ADD COLUMN jellyfin_delivery_state TEXT NOT NULL DEFAULT 'none'",
+        "ALTER TABLE items ADD COLUMN jellyfin_delivery_progress REAL NOT NULL DEFAULT 0",
+        "ALTER TABLE items ADD COLUMN jellyfin_delivery_error TEXT",
+        "ALTER TABLE items ADD COLUMN jellyfin_delivery_path TEXT",
+        "ALTER TABLE items ADD COLUMN jellyfin_delivery_retry_at REAL",
+        "ALTER TABLE items ADD COLUMN jellyfin_delivery_attempts INTEGER NOT NULL DEFAULT 0",
+    ],
+    [
+        "ALTER TABLE pipelines ADD COLUMN technical_name TEXT",
+        "ALTER TABLE pipelines ADD COLUMN display_name TEXT",
+        "UPDATE pipelines SET technical_name = trim(name), display_name = NULL",
+        "UPDATE pipelines SET technical_name = slug WHERE technical_name IS NULL "  # noqa: ISC004
+        "OR technical_name = '' OR lower(technical_name) IN ("
+        "SELECT lower(technical_name) FROM pipelines "
+        "GROUP BY lower(technical_name) HAVING COUNT(*) > 1)",
+        "CREATE UNIQUE INDEX idx_pipelines_technical_name "  # noqa: ISC004
+        "ON pipelines(technical_name COLLATE NOCASE)",
+    ],
+    [
+        "ALTER TABLE items ADD COLUMN jellyfin_canonical_stem TEXT",
+        "ALTER TABLE items ADD COLUMN jellyfin_rename_original INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE items ADD COLUMN jellyfin_original_path TEXT",
+    ],
+    [
+        "ALTER TABLE items ADD COLUMN jellyfin_source_id TEXT",
+    ],
+    [
+        "ALTER TABLE preview_sessions ADD COLUMN source_jellyfin_source_id TEXT",
+        "ALTER TABLE pipelines ADD COLUMN technical_name_folded TEXT",
+        "CREATE UNIQUE INDEX idx_pipelines_technical_name_folded "  # noqa: ISC004
+        "ON pipelines(technical_name_folded)",
+        """
+        CREATE TABLE jellyfin_source_cache (
+            jellyfin_item_id TEXT NOT NULL,
+            source_id TEXT NOT NULL,
+            relpath TEXT NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (jellyfin_item_id, source_id, relpath)
+        )
+        """,
+    ],
 ]
 
 
@@ -98,6 +144,43 @@ class Database:
                 for sql in statements:
                     self.conn.execute(sql)
                 self.conn.execute(f"PRAGMA user_version = {number}")
+        self._backfill_technical_name_folded()
+
+    def _backfill_technical_name_folded(self) -> None:
+        columns = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(pipelines)").fetchall()
+        }
+        if "technical_name_folded" not in columns:
+            return
+        rows = self.conn.execute(
+            "SELECT id, technical_name, technical_name_folded FROM pipelines "
+            "ORDER BY created_at, id"
+        ).fetchall()
+        if not rows:
+            return
+        with self.transaction():
+            used: set[str] = set()
+            for row in rows:
+                base = (row["technical_name"] or "").strip() or "pipeline"
+                candidate = base
+                folded = candidate.casefold()
+                number = 1
+                while folded in used:
+                    number += 1
+                    suffix = f"-{number}"
+                    candidate = f"{base[: max(1, 100 - len(suffix))]}{suffix}"
+                    folded = candidate.casefold()
+                used.add(folded)
+                if (
+                    row["technical_name"] != candidate
+                    or row["technical_name_folded"] != folded
+                ):
+                    self.conn.execute(
+                        "UPDATE pipelines SET technical_name = ?, technical_name_folded = ? "
+                        "WHERE id = ?",
+                        (candidate, folded, row["id"]),
+                    )
 
     @contextmanager
     def transaction(self) -> Iterator[None]:

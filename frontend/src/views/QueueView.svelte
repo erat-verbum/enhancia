@@ -1,7 +1,13 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import WorkRow from '../lib/components/WorkRow.svelte';
-  import { basename, formatClock, isTerminal, statusLabel } from '../lib/format';
+  import {
+    basename,
+    clipBadgeClass,
+    clipStatusText,
+    formatClock,
+    isTerminal,
+  } from '../lib/format';
   import { navigate } from '../lib/router';
   import type {
     ActionMenuItem,
@@ -253,14 +259,14 @@
       });
       if (item.queue === 'normal') {
         items.push({
-          label: 'Move to priority',
+          label: 'Move to Priority queue',
           onSelect: () => {
             void move(item, 'priority');
           },
         });
       } else if (item.queue === 'priority') {
         items.push({
-          label: 'Move to normal',
+          label: 'Move to Normal queue',
           onSelect: () => {
             void move(item, 'normal');
           },
@@ -281,24 +287,6 @@
 
   function clampPercent(value: number): number {
     return Math.max(0, Math.min(100, value));
-  }
-
-  function clipBadgeClass(status: PreviewSession['clip_status']): string {
-    if (status === 'ready') return 'status-completed';
-    if (status === 'failed') return 'status-failed';
-    if (status === 'downloading' || status === 'preparing') return 'status-running';
-    return 'status-queued';
-  }
-
-  function clipStatusText(session: PreviewSession): string {
-    if (session.clip_status === 'downloading') {
-      return `downloading ${Math.round(session.download_progress)}%`;
-    }
-    if (session.clip_status === 'download_pending') return 'download queued';
-    if (session.clip_status === 'ready' || session.clip_status === 'failed') {
-      return session.clip_status;
-    }
-    return `${statusLabel(session.clip_status)}…`;
   }
 
   function sessionProgressText(row: { session: PreviewSession; items: Item[] }): string {
@@ -330,7 +318,7 @@
       class:empty-lane={priorityItems.length === 0}
       class:drag-over={dragOverLane === 'priority'}
       role="region"
-      aria-label="Priority lane"
+      aria-label="Priority queue"
       ondragover={(event) => onDragOverLane(event, 'priority')}
       ondragleave={() => (dragOverLane = null)}
       ondrop={(event) => onLaneDrop(event, 'priority')}
@@ -340,10 +328,10 @@
         <span class="count" aria-label={`${priorityItems.length} items`}>{priorityItems.length}</span>
       </div>
       {#if priorityItems.length > 0}
-        <p class="lane-subtitle">Runs before normal work when a slot frees up.</p>
+        <p class="lane-subtitle">Runs before normal jobs when a slot frees up.</p>
       {/if}
       {#if priorityItems.length === 0}
-        <p class="lane-empty">Nothing queued. Promote a job or drag one here.</p>
+        <p class="lane-empty">Nothing queued. Move a job here or drag one.</p>
       {/if}
       {#each priorityItems as item (item.id)}
         <WorkRow
@@ -379,7 +367,7 @@
       class:empty-lane={normalItems.length === 0}
       class:drag-over={dragOverLane === 'normal'}
       role="region"
-      aria-label="Normal lane"
+      aria-label="Normal queue"
       ondragover={(event) => onDragOverLane(event, 'normal')}
       ondragleave={() => (dragOverLane = null)}
       ondrop={(event) => onLaneDrop(event, 'normal')}
@@ -392,7 +380,7 @@
         <p class="lane-subtitle">Runs in order, respecting time windows.</p>
       {/if}
       {#if normalItems.length === 0}
-        <p class="lane-empty">Nothing queued. New full runs wait here in order.</p>
+        <p class="lane-empty">Nothing queued. New full-run jobs wait here in order.</p>
       {/if}
       {#each normalItems as item (item.id)}
         <WorkRow
@@ -426,7 +414,7 @@
     <section class="panel lane preview-lane" class:empty-lane={previewSessionRows.length === 0}>
       <div class="lane-head">
         <h3><span class="lane-dot preview-dot"></span>Preview renders</h3>
-        <span class="count" aria-label={`${previewSessionRows.length} active sessions`}>
+        <span class="count" aria-label={`${previewSessionRows.length} active preview sessions`}>
           {previewSessionRows.length}
         </span>
       </div>

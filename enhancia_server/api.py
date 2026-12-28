@@ -7,9 +7,9 @@ import re
 import shutil
 import time
 import uuid
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from collections.abc import AsyncIterator, Iterator
 from typing import Any, Literal
 
 import httpx
@@ -18,10 +18,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from . import __version__
 from .config import Config
 from .db import Database
 from .engine import Engine
 from .errors import ConflictError, DomainError, NotFoundError
+from .jellyfin import JellyfinError, JellyfinService
 from .media import MediaError, MediaTools
 from .paths import (
     WORK_ROOT,
@@ -32,17 +34,20 @@ from .paths import (
 )
 from .proxies import ProxyService
 from .runtime import HealthChecker, Runtime
-from .state import build_state
+from .settings import public_settings
+from .state import build_state, jellyfin_queue_state
 from .workers import WorkerClient
 
 
 class PipelineCreate(BaseModel):
-    name: str
+    technical_name: str
+    display_name: str | None = None
     stages: list[dict[str, Any]]
 
 
 class PipelineUpdate(BaseModel):
-    name: str | None = None
+    technical_name: str | None = None
+    display_name: str | None = None
     stages: list[dict[str, Any]] | None = None
 
 
@@ -57,12 +62,14 @@ class ItemCreate(BaseModel):
     queue: Literal["normal", "priority"] = "normal"
     output_name: str | None = None
     source_name: str | None = None
+    jellyfin_rename_original: bool = False
 
 
 class ItemPatch(BaseModel):
     pipeline_id: str | None = None
     stages: list[dict[str, Any]] | None = None
     output_name: str | None = None
+    jellyfin_rename_original: bool | None = None
 
 
 class MoveRequest(BaseModel):
@@ -80,10 +87,23 @@ class ReorderRequest(BaseModel):
 class PreviewSessionCreate(BaseModel):
     source_relpath: str | None = None
     source_url: str | None = None
+    source_jellyfin_id: str | None = None
+    source_id: str | None = None
     source_name: str | None = None
     timestamp: float = 0
     duration: float = 5
     candidates: list[dict[str, Any]]
+
+
+class JellyfinTestRequest(BaseModel):
+    url: str | None = None
+    api_key: str | None = None
+
+
+class JellyfinQueueRequest(BaseModel):
+    pipeline_id: str
+    queue: Literal["normal", "priority"] = "normal"
+    source_id: str | None = None
 
 
 class PreviewCandidateCreate(BaseModel):
@@ -213,7 +233,10 @@ def create_app(
     http_client = httpx.AsyncClient(timeout=config.worker_timeout)
     worker_client = WorkerClient(http_client, config.worker_timeout)
     media = MediaTools(config)
-    runtime = Runtime(engine, worker_client, media, config.tick_interval)
+    jellyfin = JellyfinService(engine.get_settings)
+    runtime = Runtime(
+        engine, worker_client, media, config.tick_interval, jellyfin=jellyfin
+    )
     health = HealthChecker(engine, worker_client, config.health_interval)
     proxies = ProxyService(config, media)
 
@@ -226,16 +249,18 @@ def create_app(
         finally:
             await health.stop()
             await runtime.stop()
+            await jellyfin.close()
             await http_client.aclose()
             db.close()
 
-    app = FastAPI(title="enhancia-server", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="enhancia-server", version=__version__, lifespan=lifespan)
     app.state.config = config
     app.state.db = db
     app.state.engine = engine
     app.state.runtime = runtime
     app.state.health = health
     app.state.proxies = proxies
+    app.state.jellyfin = jellyfin
 
     @app.exception_handler(DomainError)
     async def domain_error_handler(_request: Request, exc: DomainError) -> JSONResponse:
@@ -249,6 +274,10 @@ def create_app(
     @app.exception_handler(MediaError)
     async def media_error_handler(_request: Request, exc: MediaError) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    @app.exception_handler(JellyfinError)
+    async def jellyfin_error_handler(_request: Request, exc: JellyfinError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
 
     # ------------------------------------------------------------------ state & events
 
@@ -317,12 +346,21 @@ def create_app(
 
     @app.post("/api/pipelines", status_code=201)
     async def create_pipeline(body: PipelineCreate) -> dict[str, Any]:
-        return await runtime.call(engine.create_pipeline, body.name, body.stages)
+        return await runtime.call(
+            engine.create_pipeline, body.technical_name, body.stages, body.display_name
+        )
 
     @app.put("/api/pipelines/{pipeline_id}")
     async def update_pipeline(pipeline_id: str, body: PipelineUpdate) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if "display_name" in body.model_fields_set:
+            updates["display_name"] = body.display_name
         return await runtime.call(
-            engine.update_pipeline, pipeline_id, name=body.name, stages=body.stages
+            engine.update_pipeline,
+            pipeline_id,
+            technical_name=body.technical_name,
+            stages=body.stages,
+            **updates,
         )
 
     @app.delete("/api/pipelines/{pipeline_id}", status_code=204)
@@ -333,13 +371,26 @@ def create_app(
 
     @app.post("/api/items", status_code=201)
     async def create_item(body: ItemCreate) -> dict[str, Any]:
+        source = body.source
+        if isinstance(source, dict) and source.get("type") == "jellyfin":
+            resolved = await jellyfin.describe_item(
+                source.get("item_id"), source_id=source.get("source_id")
+            )
+            source = {
+                "type": "jellyfin",
+                "item_id": resolved["id"],
+                "source_id": resolved["source_id"],
+                "filename": resolved["filename"],
+                "canonical_stem": resolved["canonical_stem"],
+            }
         return await runtime.call(
             engine.add_item,
-            source=body.source,
+            source=source,
             pipeline_id=body.pipeline_id,
             queue=body.queue,
             output_name=body.output_name,
             source_name=body.source_name,
+            jellyfin_rename_original=body.jellyfin_rename_original,
         )
 
     @app.post("/api/items/upload", status_code=201)
@@ -369,12 +420,16 @@ def create_app(
 
     @app.patch("/api/items/{item_id}")
     async def patch_item(item_id: str, body: ItemPatch) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if "jellyfin_rename_original" in body.model_fields_set:
+            updates["jellyfin_rename_original"] = body.jellyfin_rename_original
         return await runtime.call(
             engine.edit_item,
             item_id,
             pipeline_id=body.pipeline_id,
             stages=body.stages,
             output_name=body.output_name,
+            **updates,
         )
 
     @app.delete("/api/items/{item_id}", status_code=204)
@@ -397,6 +452,10 @@ def create_app(
     async def move_item(item_id: str, body: MoveRequest) -> dict[str, Any]:
         return await runtime.call(engine.move_item, item_id, body.queue)
 
+    @app.post("/api/items/{item_id}/jellyfin-retry")
+    async def retry_jellyfin_delivery(item_id: str) -> dict[str, Any]:
+        return await runtime.call(engine.retry_jellyfin_delivery, item_id)
+
     @app.post("/api/items/{item_id}/rerun", status_code=201)
     async def rerun_item(item_id: str, body: RerunRequest | None = None) -> dict[str, Any]:
         queue = body.queue if body is not None else None
@@ -409,17 +468,112 @@ def create_app(
     # ------------------------------------------------------------------ settings
 
     @app.put("/api/settings")
-    async def put_settings(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        return await runtime.call(engine.update_settings, body)
+    async def put_settings(body: dict[str, Any] = Body(...)) -> dict[str, Any]:  # noqa: B008
+        saved = await runtime.call(engine.update_settings, body)
+        return public_settings(saved)
+
+    # ------------------------------------------------------------------ jellyfin
+
+    @app.get("/api/jellyfin/libraries")
+    async def jellyfin_libraries() -> list[dict[str, Any]]:
+        return await jellyfin.list_libraries()
+
+    @app.get("/api/jellyfin/items")
+    async def jellyfin_items(
+        library_id: str,
+        search: str = "",
+        start: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        return await jellyfin.list_items(
+            library_id, search=search, start=start, limit=limit
+        )
+
+    @app.get("/api/jellyfin/items/{item_id}")
+    async def jellyfin_item(item_id: str) -> dict[str, Any]:
+        return (await jellyfin.describe_item(item_id))["summary"]
+
+    @app.post("/api/jellyfin/test")
+    async def jellyfin_test(body: JellyfinTestRequest | None = None) -> dict[str, Any]:
+        return await jellyfin.test_connection(
+            url=body.url if body else None,
+            api_key=body.api_key if body else None,
+        )
+
+    async def queue_payload(item_id: str) -> dict[str, Any]:
+        resolved = await jellyfin.queue_target(item_id)
+        target_ids = [target["id"] for target in resolved["targets"]]
+        queue_state = jellyfin_queue_state(engine, target_ids)
+        active_ids = set(queue_state.pop("active_target_ids"))
+        item = resolved["item"]
+        item["available_count"] = len(
+            [target for target in resolved["targets"] if target["id"] not in active_ids]
+        )
+        return {"item": item, **queue_state}
+
+    @app.get("/api/jellyfin/queue/{item_id}")
+    async def jellyfin_queue_context(item_id: str) -> dict[str, Any]:
+        return await queue_payload(item_id)
+
+    @app.post("/api/jellyfin/queue/{item_id}", status_code=201)
+    async def jellyfin_queue_enqueue(
+        item_id: str, body: JellyfinQueueRequest
+    ) -> dict[str, Any]:
+        resolved = await jellyfin.queue_target(item_id)
+        item = resolved["item"]
+        targets = resolved["targets"]
+        if not item["queueable"] or not targets:
+            raise ValueError(item["reason"] or "this Jellyfin item cannot be queued")
+        selected_source: dict[str, Any] | None = None
+        if body.source_id is not None:
+            if item["type"] not in (
+                "Movie",
+                "Episode",
+                "Video",
+                "MusicVideo",
+                "HomeVideo",
+            ):
+                raise ValueError(
+                    "source_id can only be selected for a single movie or episode"
+                )
+            selected_source = await jellyfin.describe_item(
+                item_id, source_id=body.source_id
+            )
+        return await runtime.call(
+            engine.enqueue_jellyfin_targets,
+            pipeline_id=body.pipeline_id,
+            targets=targets,
+            queue=body.queue,
+            selected_source=selected_source,
+        )
 
     # ------------------------------------------------------------------ previews
 
     @app.post("/api/previews/sessions", status_code=201)
     async def create_preview_session(body: PreviewSessionCreate) -> dict[str, Any]:
+        source_jellyfin_id = body.source_jellyfin_id
+        source_jellyfin_source_id = None
+        source_jellyfin_filename = None
+        if isinstance(source_jellyfin_id, str) and source_jellyfin_id.strip():
+            if body.source_relpath or body.source_url:
+                raise ValueError("provide only one preview source")
+            resolved = await jellyfin.describe_item(
+                source_jellyfin_id, source_id=body.source_id
+            )
+            source_jellyfin_id = resolved["id"]
+            source_jellyfin_source_id = resolved["source_id"]
+            source_jellyfin_filename = resolved["filename"]
+        elif body.source_id is not None:
+            raise ValueError("source_id is only supported with source_jellyfin_id")
+        else:
+            source_jellyfin_id = None
         return await runtime.call(
             engine.create_preview_session,
             source_relpath=body.source_relpath,
             source_url=body.source_url,
+            source_jellyfin_id=source_jellyfin_id,
+            source_jellyfin_source_id=source_jellyfin_source_id,
+            source_jellyfin_filename=source_jellyfin_filename,
             source_name=body.source_name,
             timestamp=body.timestamp,
             duration=body.duration,
@@ -443,7 +597,7 @@ def create_app(
         left = library_path(config.library_dir, left_rel)
         right = library_path(config.library_dir, right_rel)
         if not left.is_file() or not right.is_file():
-            raise ValueError("both comparison files must exist in the library")
+            raise ValueError("both compare files must exist in the library")
         duration = body.duration if body.duration is not None else config.proxy_cache_seconds
         return await proxies.get_proxy(
             left,

@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Enhancia</title>
+</head>
+<body>
+    <div id="configPage" data-role="page" class="page type-interior pluginConfigurationPage configPage" data-require="emby-input,emby-button">
+        <div data-role="content">
+            <div class="content-primary">
+                <h1 class="enhancia-config-heading" style="display: flex; align-items: center; gap: 0.45em;">
+                    <span class="enhancia-config-mark" aria-hidden="true" style="display: inline-flex; align-items: center; justify-content: center; width: 1.2em; height: 1.2em; color: #69a7ff; flex: none;">
+                        <svg viewBox="0 0 24 24" fill="none" style="display: block; width: 100%; height: 100%;">
+                            <path d="M3.8 20.2 14 10" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+                            <path d="M17.5 2.4Q17.5 5.8 20.9 5.8Q17.5 5.8 17.5 9.2Q17.5 5.8 14.1 5.8Q17.5 5.8 17.5 2.4Z" fill="currentColor"/>
+                            <path d="M10.8 2.5Q10.8 4.3 12.6 4.3Q10.8 4.3 10.8 6.1Q10.8 4.3 9 4.3Q10.8 4.3 10.8 2.5Z" fill="currentColor" opacity="0.85"/>
+                            <path d="M20.6 10.9Q20.6 12.6 22.3 12.6Q20.6 12.6 20.6 14.3Q20.6 12.6 18.9 12.6Q20.6 12.6 20.6 10.9Z" fill="currentColor" opacity="0.85"/>
+                        </svg>
+                    </span>
+                    <span>Enhancia</span>
+                </h1>
+                <p>Connect this Jellyfin plugin to your enhancia-server so movie, TV show and TV episode pages can add items to the processing queue and show their current status.</p>
+                <form class="configForm" novalidate>
+                    <div class="inputContainer">
+                        <input is="emby-input" type="url" id="enhanciaUrl" label="Enhancia server URL" placeholder="http://enhancia.local:8090" aria-describedby="enhanciaUrlHelp enhanciaUrlError" aria-invalid="false" />
+                        <div class="fieldDescription" id="enhanciaUrlHelp">Base URL of enhancia-server as reachable from the Jellyfin server (not your browser), for example <code>http://enhancia.local:8090</code>. Changes take effect immediately; no Jellyfin restart is needed. Leave blank to hide the queue panel on item pages.</div>
+                        <div class="fieldDescription" id="enhanciaUrlError" role="alert" style="display: none; color: #e26464;"></div>
+                    </div>
+                    <br />
+                    <div>
+                        <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
+                    </div>
+                </form>
+            </div>
+        </div>
+        <script type="text/javascript">
+            (function () {
+                var pluginId = '7c4f3e0a-2b8d-4d6c-9c69-1e8a5d2f6b41';
+                var page = document.querySelector('.configPage');
+                var input = document.querySelector('#enhanciaUrl');
+                var errorElement = document.querySelector('#enhanciaUrlError');
+
+                function showError(text, invalidInput) {
+                    errorElement.textContent = text || '';
+                    errorElement.style.display = text ? '' : 'none';
+                    input.setAttribute('aria-invalid', text && invalidInput ? 'true' : 'false');
+                }
+
+                function validateUrl(value) {
+                    if (!value) {
+                        return '';
+                    }
+                    var parsed;
+                    try {
+                        parsed = new URL(value);
+                    } catch (err) {
+                        return 'Enter a valid http:// or https:// URL with a host and valid port, for example http://enhancia.local:8090.';
+                    }
+                    if (/^[a-z][a-z0-9+.-]*:\/\/\//i.test(value)
+                        || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+                        || !parsed.hostname) {
+                        return 'Enter an http:// or https:// URL with a host, for example http://enhancia.local:8090.';
+                    }
+                    if (/[?#]/.test(value)) {
+                        return 'Enter only the base http:// or https:// URL without a query string or fragment, for example http://enhancia.local:8090.';
+                    }
+                    if (parsed.port && (!/^\d+$/.test(parsed.port)
+                        || Number(parsed.port) < 1
+                        || Number(parsed.port) > 65535)) {
+                        return 'Enter an http:// or https:// URL with a valid port, for example http://enhancia.local:8090.';
+                    }
+                    return '';
+                }
+
+                function hideLoading() {
+                    if (window.Dashboard) {
+                        window.Dashboard.hideLoadingMsg();
+                    }
+                }
+
+                input.addEventListener('input', function () {
+                    showError('', false);
+                });
+
+                page.addEventListener('pageshow', function () {
+                    if (!window.ApiClient || !window.Dashboard) {
+                        return;
+                    }
+                    window.Dashboard.showLoadingMsg();
+                    window.ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        showError('', false);
+                        input.value = (config && config.EnhanciaUrl) || '';
+                        input.dispatchEvent(new Event('change', { bubbles: true, cancelable: false }));
+                    }).catch(function () {
+                        showError('Could not load Enhancia settings.', false);
+                    }).then(hideLoading);
+                });
+
+                document.querySelector('.configForm').addEventListener('submit', function (event) {
+                    event.preventDefault();
+                    var value = input.value.trim();
+                    var validation = validateUrl(value);
+                    if (validation) {
+                        showError(validation, true);
+                        input.focus();
+                        return false;
+                    }
+                    showError('', false);
+                    if (!window.ApiClient || !window.Dashboard) {
+                        return false;
+                    }
+                    window.Dashboard.showLoadingMsg();
+                    window.ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        config = config || {};
+                        config.EnhanciaUrl = value.replace(/\/+$/, '');
+                        return window.ApiClient.updatePluginConfiguration(pluginId, config);
+                    }).then(function (result) {
+                        return window.Dashboard.processPluginConfigurationUpdateResult(result);
+                    }).catch(function (err) {
+                        showError((err && err.message) || 'Could not save Enhancia settings.', false);
+                    }).then(hideLoading);
+                    return false;
+                });
+            })();
+        </script>
+    </div>
+</body>
+</html>

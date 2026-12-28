@@ -41,7 +41,10 @@ def test_builtin_option_schemas_apply_defaults_and_reject_bad_options():
 async def test_pipeline_crud_validation_snapshot_and_live_edit_isolation(env):
     response = await env.client.post(
         "/api/pipelines",
-        json={"name": "DVD Upscale", "stages": [{"worker": "realviformer", "options": {}}]},
+        json={
+            "technical_name": "DVD Upscale",
+            "stages": [{"worker": "realviformer", "options": {}}],
+        },
     )
     assert response.status_code == 201
     pipeline = response.json()
@@ -49,16 +52,27 @@ async def test_pipeline_crud_validation_snapshot_and_live_edit_isolation(env):
     assert "window_restricted" not in pipeline["stages"][0]
     assert pipeline["stages"][0]["options"]["mode"] == "4x-3x"
 
-    # Unique slug on duplicate name.
-    second = await env.create_pipeline("DVD Upscale")
-    assert second["slug"] == "dvd-upscale-2"
+    # Technical names are unique case-insensitively; display names are optional.
+    duplicate = await env.client.post(
+        "/api/pipelines",
+        json={
+            "technical_name": "dvd upscale",
+            "stages": [{"worker": "realviformer", "options": {}}],
+        },
+    )
+    assert duplicate.status_code == 409
 
     # Validation errors return 400.
-    bad = await env.client.post("/api/pipelines", json={"name": "Bad", "stages": []})
+    bad = await env.client.post(
+        "/api/pipelines", json={"technical_name": "Bad", "stages": []}
+    )
     assert bad.status_code == 400
     bad_worker = await env.client.post(
         "/api/pipelines",
-        json={"name": "Bad", "stages": [{"worker": "flashvsrplus", "options": {}}]},
+        json={
+            "technical_name": "Bad",
+            "stages": [{"worker": "flashvsrplus", "options": {}}],
+        },
     )
     assert bad_worker.status_code == 400
     assert "required" in bad_worker.json()["detail"]
@@ -67,7 +81,8 @@ async def test_pipeline_crud_validation_snapshot_and_live_edit_isolation(env):
     updated = await env.client.put(
         f"/api/pipelines/{pipeline['id']}",
         json={
-            "name": "Renamed",
+            "technical_name": "Renamed",
+            "display_name": "DVD Upscale",
             "stages": [
                 {"worker": "subtitleconverter", "options": {}, "window_restricted": True}
             ],
@@ -75,6 +90,8 @@ async def test_pipeline_crud_validation_snapshot_and_live_edit_isolation(env):
     )
     assert updated.status_code == 200
     assert updated.json()["slug"] == "dvd-upscale"
+    assert updated.json()["technical_name"] == "Renamed"
+    assert updated.json()["display_name"] == "DVD Upscale"
     assert "window_restricted" not in updated.json()["stages"][0]
     state = await env.get_state()
     assert "default_window_restricted" not in state["workers"][0]["schema"]
@@ -82,7 +99,11 @@ async def test_pipeline_crud_validation_snapshot_and_live_edit_isolation(env):
     # Snapshot isolation: item added before the edit keeps old snapshot, later item gets new one.
     env.make_file("movie.mkv")
     first = await env.client.post(
-        "/api/pipelines", json={"name": "Original", "stages": [{"worker": "realviformer", "options": {}}]}
+        "/api/pipelines",
+        json={
+            "technical_name": "Original",
+            "stages": [{"worker": "realviformer", "options": {}}],
+        },
     )
     pipe = first.json()
     item1 = await env.add_local("movie.mkv", pipe["id"])
@@ -97,8 +118,8 @@ async def test_pipeline_crud_validation_snapshot_and_live_edit_isolation(env):
     assert s2["pipeline_snapshot"]["stages"][0]["worker"] == "subtitleconverter"
     # Different output names due to collision handling.
     assert s1["output_relpath"] != s2["output_relpath"]
-    assert s1["output_relpath"] == "original/outputs/movie.mkv"
-    assert s2["output_relpath"] == "original/outputs/movie (2).mkv"
+    assert s1["output_relpath"] == "original/outputs/movie - Enhanced (Original).mkv"
+    assert s2["output_relpath"] == "original/outputs/movie - Enhanced (Original) (2).mkv"
 
     # Deleting a template leaves snapshots intact.
     await env.client.delete(f"/api/pipelines/{pipe['id']}")
@@ -147,7 +168,7 @@ async def test_output_naming_and_editing_before_start(env):
     pipeline = await env.create_pipeline("My Pipe")
     env.make_file("folder/Input Film.mkv")
     item = await env.add_local("folder/Input Film.mkv", pipeline["id"], queue="normal")
-    assert item["output_relpath"] == "my-pipe/outputs/Input Film.mkv"
+    assert item["output_relpath"] == "my-pipe/outputs/Input Film - Enhanced (My Pipe).mkv"
     assert (env.library / "my-pipe/outputs").is_dir()
 
     # Explicit output name works and collision is rejected.
@@ -246,7 +267,7 @@ async def test_multistage_pipeline_chains_paths_and_cleans_work(env):
         await asyncio.sleep(0.01)
     real_job = real_worker.job_by_id(real_worker.active_job_id() or "")
     assert real_job["parameters"]["input"] == f"/input/.enhancia/work/{item_id}/stage-1.mkv"
-    assert real_job["parameters"]["output"] == "/output/chain/outputs/film.mkv"
+    assert real_job["parameters"]["output"] == "/output/chain/outputs/film - Enhanced (Chain).mkv"
     real_worker.complete_job(real_job["id"])
 
     done = await env.wait_status(item_id, "completed")
@@ -278,7 +299,7 @@ async def test_inter_stage_cooldown_waits_before_next_dispatch(env):
     await asyncio.sleep(0.1)
     state_item = await env.item(item["id"])
     assert state_item["status"] == "running"
-    assert state_item["wait_reason"] == "inter-stage cooldown"
+    assert state_item["wait_reason"] == "inter-stage delay"
     assert env.workers["flashvsrplus"].active_job_id() is None
     env.clock.advance(10.1)
     await env.wait_item(item["id"], lambda i: i["stages"][1]["status"] == "running")
@@ -361,7 +382,7 @@ async def test_url_download_succeeds_then_runs_full_item(env):
     item = response.json()
     assert item["status"] == "downloading"
     assert item["source_relpath"] == "downloads/funny-cat.mkv"
-    assert item["output_relpath"] == "test/outputs/funny-cat.mkv"
+    assert item["output_relpath"] == "test/outputs/funny-cat - Enhanced (Test).mkv"
 
     # It downloads at any time (no schedule), then enters the queue and runs.
     await env.wait_status(item["id"], "running")

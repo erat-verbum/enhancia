@@ -95,7 +95,9 @@ class Harness:
     async def create_pipeline(self, name: str = "Test", stages: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         if stages is None:
             stages = [{"worker": "realviformer", "options": {}}]
-        response = await self.client.post("/api/pipelines", json={"name": name, "stages": stages})
+        response = await self.client.post(
+            "/api/pipelines", json={"technical_name": name, "stages": stages}
+        )
         assert response.status_code == 201, response.text
         return response.json()
 

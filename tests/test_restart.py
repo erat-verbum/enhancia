@@ -97,7 +97,7 @@ async def test_restart_resumes_running_job_and_keeps_queued_items(tmp_path: Path
     )
     try:
         app1 = setup_app(tmp_path, clock, config)
-        async with app1.router.lifespan_context(app1):
+        async with app1.router.lifespan_context(app1):  # noqa: SIM117
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app1), base_url="http://test"
             ) as client:
@@ -105,7 +105,7 @@ async def test_restart_resumes_running_job_and_keeps_queued_items(tmp_path: Path
                 pipeline = (
                     await client.post(
                         "/api/pipelines",
-                        json={"name": "Pipe", "stages": [{"worker": "realviformer", "options": {}}]},
+                        json={"technical_name": "Pipe", "stages": [{"worker": "realviformer", "options": {}}]},
                     )
                 ).json()
                 a = (
@@ -118,7 +118,7 @@ async def test_restart_resumes_running_job_and_keeps_queued_items(tmp_path: Path
                     )
                 ).json()
                 job_id = await wait_worker_job(
-                    fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/a.mkv")
+                    fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/a - Enhanced (Pipe).mkv")
                 )
                 b = (
                     await client.post(
@@ -138,7 +138,7 @@ async def test_restart_resumes_running_job_and_keeps_queued_items(tmp_path: Path
         (orphan / "stage-0.mkv").write_bytes(b"junk")
 
         app2 = setup_app(tmp_path, clock, config)
-        async with app2.router.lifespan_context(app2):
+        async with app2.router.lifespan_context(app2):  # noqa: SIM117
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app2), base_url="http://test"
             ) as client:
@@ -159,7 +159,7 @@ async def test_restart_resumes_running_job_and_keeps_queued_items(tmp_path: Path
                 fakes["realviformer"].complete_job(job_id)
                 await wait_item(client, a["id"], lambda i: i["status"] == "completed")
                 b_job = await wait_worker_job(
-                    fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/b.mkv")
+                    fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/b - Enhanced (Pipe).mkv")
                 )
                 assert fakes["realviformer"].counter == 2
                 fakes["realviformer"].complete_job(b_job)
@@ -184,7 +184,7 @@ async def test_restart_reconciles_crash_during_submission_without_duplicate(tmp_
     )
     try:
         app1 = setup_app(tmp_path, clock, config)
-        async with app1.router.lifespan_context(app1):
+        async with app1.router.lifespan_context(app1):  # noqa: SIM117
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app1), base_url="http://test"
             ) as client:
@@ -192,7 +192,7 @@ async def test_restart_reconciles_crash_during_submission_without_duplicate(tmp_
                 pipeline = (
                     await client.post(
                         "/api/pipelines",
-                        json={"name": "Pipe", "stages": [{"worker": "realviformer", "options": {}}]},
+                        json={"technical_name": "Pipe", "stages": [{"worker": "realviformer", "options": {}}]},
                     )
                 ).json()
                 item = (
@@ -205,7 +205,7 @@ async def test_restart_reconciles_crash_during_submission_without_duplicate(tmp_
                     )
                 ).json()
                 await wait_worker_job(
-                    fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/a.mkv")
+                    fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/a - Enhanced (Pipe).mkv")
                 )
                 assert fakes["realviformer"].counter == 1
 
@@ -225,12 +225,12 @@ async def test_restart_reconciles_crash_during_submission_without_duplicate(tmp_
         connection.close()
 
         app2 = setup_app(tmp_path, clock, config)
-        async with app2.router.lifespan_context(app2):
+        async with app2.router.lifespan_context(app2):  # noqa: SIM117
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app2), base_url="http://test"
             ) as client:
                 job_id = await wait_worker_job(
-                    fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/a.mkv")
+                    fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/a - Enhanced (Pipe).mkv")
                 )
                 state = await wait_for_state(
                     client,
@@ -261,7 +261,7 @@ async def test_restart_resumes_interrupted_download(tmp_path: Path):
     )
     try:
         app1 = setup_app(tmp_path, clock, config)
-        async with app1.router.lifespan_context(app1):
+        async with app1.router.lifespan_context(app1):  # noqa: SIM117
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app1), base_url="http://test"
             ) as client:
@@ -269,7 +269,7 @@ async def test_restart_resumes_interrupted_download(tmp_path: Path):
                 pipeline = (
                     await client.post(
                         "/api/pipelines",
-                        json={"name": "Pipe", "stages": [{"worker": "realviformer", "options": {}}]},
+                        json={"technical_name": "Pipe", "stages": [{"worker": "realviformer", "options": {}}]},
                     )
                 ).json()
                 item = (
@@ -285,7 +285,7 @@ async def test_restart_resumes_interrupted_download(tmp_path: Path):
                 assert not (library / "downloads" / "clip.mkv").exists()
 
         app2 = setup_app(tmp_path, clock, config)
-        async with app2.router.lifespan_context(app2):
+        async with app2.router.lifespan_context(app2):  # noqa: SIM117
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app2), base_url="http://test"
             ) as client:
@@ -297,7 +297,7 @@ async def test_restart_resumes_interrupted_download(tmp_path: Path):
                 )
                 assert (library / "downloads" / "clip.mkv").read_bytes() == b"resumed-download"
                 job_id = await wait_worker_job(
-                    fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/clip.mkv")
+                    fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/clip - Enhanced (Pipe).mkv")
                 )
                 fakes["realviformer"].complete_job(job_id)
                 await wait_item(client, item["id"], lambda i: i["status"] == "completed")
@@ -339,7 +339,7 @@ async def test_restart_during_suspend_and_resume_reconciles_worker_state(tmp_pat
 
     try:
         app1 = setup_app(tmp_path, clock, config)
-        async with app1.router.lifespan_context(app1):
+        async with app1.router.lifespan_context(app1):  # noqa: SIM117
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app1), base_url="http://test"
             ) as client:
@@ -347,7 +347,7 @@ async def test_restart_during_suspend_and_resume_reconciles_worker_state(tmp_pat
                 pipeline = (
                     await client.post(
                         "/api/pipelines",
-                        json={"name": "Pipe", "stages": [{"worker": "realviformer", "options": {}}]},
+                        json={"technical_name": "Pipe", "stages": [{"worker": "realviformer", "options": {}}]},
                     )
                 ).json()
                 first = (
@@ -359,13 +359,13 @@ async def test_restart_during_suspend_and_resume_reconciles_worker_state(tmp_pat
                         },
                     )
                 ).json()
-                first_job = await wait_worker_job(fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/a.mkv"))
+                first_job = await wait_worker_job(fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/a - Enhanced (Pipe).mkv"))
 
         # Crash while suspending before the worker processed the suspend: job is still running.
         set_stage_fields(first["id"], status="suspending")
 
         app2 = setup_app(tmp_path, clock, config)
-        async with app2.router.lifespan_context(app2):
+        async with app2.router.lifespan_context(app2):  # noqa: SIM117
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app2), base_url="http://test"
             ) as client:
@@ -386,14 +386,14 @@ async def test_restart_during_suspend_and_resume_reconciles_worker_state(tmp_pat
                         },
                     )
                 ).json()
-                second_job = await wait_worker_job(fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/b.mkv"))
+                second_job = await wait_worker_job(fakes["realviformer"], lambda j: j["parameters"]["output"].endswith("/b - Enhanced (Pipe).mkv"))
 
         # Crash while resuming: worker had already suspended; stage says resuming but worker is suspended.
         fakes["realviformer"].confirm_suspend(second_job)
         set_stage_fields(second["id"], status="resuming")
 
         app3 = setup_app(tmp_path, clock, config)
-        async with app3.router.lifespan_context(app3):
+        async with app3.router.lifespan_context(app3):  # noqa: SIM117
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app3), base_url="http://test"
             ) as client:
@@ -406,6 +406,106 @@ async def test_restart_during_suspend_and_resume_reconciles_worker_state(tmp_pat
                 assert fakes["realviformer"].job_by_id(second_job)["state"] == "running"
                 fakes["realviformer"].complete_job(second_job)
                 await wait_item(client, second["id"], lambda i: i["status"] == "completed")
+    finally:
+        for fake in fakes.values():
+            fake.stop()
+
+
+async def test_restart_during_cancel_reconciles_before_retrying(tmp_path: Path):
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "a.mkv").write_bytes(b"a")
+    fakes = {wid: FakeWorker(wid, library) for wid in WORKER_IDS}
+    clock = FakeClock()
+    config = Config(
+        library_dir=library,
+        state_dir=tmp_path / "state",
+        tick_interval=0.02,
+        worker_timeout=1.0,
+        health_interval=0.05,
+    )
+    try:
+        app1 = setup_app(tmp_path, clock, config)
+        async with app1.router.lifespan_context(app1), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app1), base_url="http://test"
+        ) as client:
+            await configure_workers(client, fakes)
+            pipeline = (
+                await client.post(
+                    "/api/pipelines",
+                    json={
+                        "technical_name": "Pipe",
+                        "stages": [{"worker": "realviformer", "options": {}}],
+                    },
+                )
+            ).json()
+            item = (
+                await client.post(
+                    "/api/items",
+                    json={
+                        "source": {"type": "local", "path": "a.mkv"},
+                        "pipeline_id": pipeline["id"],
+                    },
+                )
+            ).json()
+            job_id = await wait_worker_job(
+                fakes["realviformer"],
+                lambda j: j["parameters"]["output"].endswith(
+                    "/a - Enhanced (Pipe).mkv"
+                ),
+            )
+
+        # Simulate a crash after recording the cancel but before the worker confirmed it.
+        connection = sqlite3.connect(config.db_path)
+        row = connection.execute(
+            "SELECT stages_state FROM items WHERE id = ?", (item["id"],)
+        ).fetchone()
+        stages = json.loads(row[0])
+        stages[0]["status"] = "cancelling"
+        stages[0]["block_slot"] = True
+        stages[0]["retry_at"] = 0.0
+        connection.execute(
+            "UPDATE items SET status = 'cancelled', stages_state = ?, finished_at = ? "
+            "WHERE id = ?",
+            (json.dumps(stages), clock(), item["id"]),
+        )
+        connection.commit()
+        connection.close()
+
+        before = len(fakes["realviformer"].requests)
+        app2 = setup_app(tmp_path, clock, config)
+        async with app2.router.lifespan_context(app2), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app2), base_url="http://test"
+        ) as client:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 3.0
+            new_requests: list[tuple[str, str]] = []
+            while loop.time() < deadline:
+                new_requests = fakes["realviformer"].requests[before:]
+                if ("GET", f"/jobs/{job_id}") in new_requests:
+                    break
+                await asyncio.sleep(0.02)
+            assert ("GET", f"/jobs/{job_id}") in new_requests
+            await asyncio.sleep(0.15)
+            new_requests = fakes["realviformer"].requests[before:]
+            assert ("POST", f"/jobs/{job_id}/cancel") not in new_requests
+            assert fakes["realviformer"].job_by_id(job_id)["state"] == "running"
+
+            clock.advance(2.0)
+            await wait_item(
+                client,
+                item["id"],
+                lambda i: i["status"] == "cancelled"
+                and i["can_delete"]
+                and i["stages"][0]["status"] == "cancelled",
+            )
+            assert fakes["realviformer"].job_by_id(job_id)["state"] == "cancelled"
+            new_requests = fakes["realviformer"].requests[before:]
+            get_index = new_requests.index(("GET", f"/jobs/{job_id}"))
+            cancel_index = new_requests.index(
+                ("POST", f"/jobs/{job_id}/cancel")
+            )
+            assert get_index < cancel_index
     finally:
         for fake in fakes.values():
             fake.stop()

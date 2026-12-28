@@ -11,6 +11,15 @@ FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae78
 
 ARG ENHANCIA_UID=1000
 ARG ENHANCIA_GID=1000
+ARG ENHANCIA_VERSION=0.1.0
+ARG VCS_REF=unknown
+
+LABEL org.opencontainers.image.title="enhancia-server" \
+      org.opencontainers.image.description="Orchestrator and web GUI for enhancia video processing workers" \
+      org.opencontainers.image.source="https://github.com/erat-verbum/enhancia" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${ENHANCIA_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -20,13 +29,14 @@ ENV PYTHONUNBUFFERED=1 \
     ENHANCIA_PORT=8090
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg=7:5.1.9-0+deb12u1 ca-certificates \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
+COPY LICENSE ./LICENSE
 COPY enhancia_server ./enhancia_server
 COPY --from=frontend /build/enhancia_server/static ./enhancia_server/static
 

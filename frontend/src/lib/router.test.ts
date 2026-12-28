@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { get } from 'svelte/store';
 import {
+  jellyfinItemIdFromSource,
+  jellyfinSource,
   navigateMediaTab,
   navigateSetupTab,
   navigateView,
@@ -165,6 +167,76 @@ describe('hash router', () => {
     current = get(route);
     expect(current).toMatchObject({ view: 'media', mediaTab: 'library' });
     expect(serializeRoute(current)).toBe('#/media/library?path=uploads&file=sample.mkv');
+  });
+
+  it('preserves Jellyfin library browser state in media library routes', () => {
+    const parsed = parseHash(
+      '#/media/library?source=jellyfin&jfLib=lib-1&jfItem=item-9&path=uploads&file=local.mkv',
+    );
+    expect(parsed).toMatchObject({
+      view: 'media',
+      mediaTab: 'library',
+      librarySource: 'jellyfin',
+      jellyfinLibrary: 'lib-1',
+      jellyfinItem: 'item-9',
+      libraryPath: 'uploads',
+      libraryFile: 'local.mkv',
+    });
+    expect(serializeRoute(parsed)).toBe(
+      '#/media/library?path=uploads&file=local.mkv&source=jellyfin&jfLib=lib-1&jfItem=item-9',
+    );
+
+    const local = parseHash('#/media/library?path=uploads');
+    expect(local.librarySource).toBe('local');
+    expect(local.jellyfinItem).toBeNull();
+    expect(serializeRoute(local)).toBe('#/media/library?path=uploads');
+  });
+
+  it('round-trips Jellyfin composer source prefills and rejects lookalike local paths', () => {
+    const itemId = 'abcdef0123456789abcdef0123456789';
+    const source = jellyfinSource(itemId);
+    expect(source).toBe(`jellyfin:${itemId}`);
+    expect(jellyfinItemIdFromSource(source)).toBe(itemId);
+    expect(jellyfinItemIdFromSource('uploads/source.mkv')).toBeNull();
+    expect(jellyfinItemIdFromSource('jellyfin:local-name.mkv')).toBeNull();
+    expect(jellyfinItemIdFromSource(null)).toBeNull();
+
+    const parsed = parseHash(
+      `#/media/review?newPreview=1&previewSource=${encodeURIComponent(source)}&jfLib=lib-1`,
+    );
+    expect(parsed.previewNew).toBe(true);
+    expect(parsed.previewSource).toBe(source);
+    expect(jellyfinItemIdFromSource(parsed.previewSource)).toBe(itemId);
+    expect(parsed.jellyfinLibrary).toBe('lib-1');
+    expect(serializeRoute(parsed)).toContain('jfLib=lib-1');
+    expect(parseHash(serializeRoute(parsed))).toMatchObject({
+      previewNew: true,
+      previewSource: source,
+      jellyfinLibrary: 'lib-1',
+    });
+
+    const full = parseHash(
+      `#/work?newJob=1&jobSource=${encodeURIComponent(source)}&jfLib=lib-1`,
+    );
+    expect(full.newJob).toBe(true);
+    expect(full.jellyfinLibrary).toBe('lib-1');
+    expect(parseHash(serializeRoute(full))).toMatchObject({
+      newJob: true,
+      jobSource: source,
+      jellyfinLibrary: 'lib-1',
+    });
+
+    const overLibrary = parseHash(
+      `#/media/library?path=uploads&newJob=1&jobSource=${encodeURIComponent(source)}&jfLib=lib-1`,
+    );
+    expect(parseHash(serializeRoute(overLibrary))).toMatchObject({
+      view: 'media',
+      mediaTab: 'library',
+      librarySource: 'local',
+      newJob: true,
+      jobSource: source,
+      jellyfinLibrary: 'lib-1',
+    });
   });
 
   it('clears a new pipeline draft when switching setup tabs', () => {

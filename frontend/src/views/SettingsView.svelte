@@ -12,6 +12,11 @@
   let error = '';
   let message = '';
   let saving = false;
+  let clearJellyfinKey = false;
+  let jellyfinTesting = false;
+  let jellyfinTestToken = 0;
+  let jellyfinTestMessage = '';
+  let jellyfinTestError = '';
   let now = new Date();
   let timer: ReturnType<typeof setInterval> | undefined;
   let savedSnapshot = JSON.stringify(form);
@@ -20,10 +25,14 @@
     .split(/[\s,]+/)
     .map((value) => value.trim())
     .filter((value) => value.length > 0);
+  $: jellyfinPayload = clearJellyfinKey
+    ? { url: form.jellyfin.url.trim(), api_key: '', clear_api_key: true }
+    : { url: form.jellyfin.url.trim(), api_key: form.jellyfin.api_key.trim() };
   $: payload = {
     ...form,
     inter_stage_delay_seconds: Number(form.inter_stage_delay_seconds) || 0,
     skip_dates: skipDates,
+    jellyfin: jellyfinPayload,
   };
   $: dirty = JSON.stringify(payload) !== savedSnapshot;
   $: scheduleSummary = describeSchedule(payload, now);
@@ -69,12 +78,65 @@
     }
   }
 
+  function invalidateJellyfinTest() {
+    jellyfinTestToken += 1;
+    jellyfinTesting = false;
+    jellyfinTestMessage = '';
+    jellyfinTestError = '';
+  }
+
   function reset() {
     form = structuredClone(state.settings);
     skipText = form.skip_dates.join(', ');
     savedSnapshot = JSON.stringify(form);
+    clearJellyfinKey = false;
+    invalidateJellyfinTest();
     error = '';
     message = '';
+  }
+
+  function jellyfinUrlEdited() {
+    invalidateJellyfinTest();
+  }
+
+  function jellyfinKeyEdited() {
+    clearJellyfinKey = false;
+    invalidateJellyfinTest();
+  }
+
+  async function testJellyfin() {
+    const token = ++jellyfinTestToken;
+    jellyfinTesting = true;
+    jellyfinTestMessage = '';
+    jellyfinTestError = '';
+    try {
+      const result = await api.testJellyfin(
+        form.jellyfin.url.trim() || undefined,
+        form.jellyfin.api_key.trim() || undefined,
+      );
+      if (token !== jellyfinTestToken) return;
+      const server = `${result.server_name ?? 'Jellyfin'}${
+        result.version ? ` ${result.version}` : ''
+      }`;
+      const libraries = `${result.library_count} librar${
+        result.library_count === 1 ? 'y' : 'ies'
+      }`;
+      if (result.plugin_ready) {
+        jellyfinTestMessage = `Connected to ${server} · ${libraries} · plugin ${
+          result.plugin_version ?? 'ready'
+        }`;
+      } else {
+        const pluginError = result.plugin_error ? ` (${result.plugin_error})` : '';
+        jellyfinTestMessage =
+          `Connected to ${server} · ${libraries}, but the Enhancia plugin was not detected` +
+          `${pluginError}. Install it on Jellyfin to deliver results back.`;
+      }
+    } catch (exc) {
+      if (token !== jellyfinTestToken) return;
+      jellyfinTestError = exc instanceof Error ? exc.message : String(exc);
+    } finally {
+      if (token === jellyfinTestToken) jellyfinTesting = false;
+    }
   }
 
   function addWeeklyWindow() {
@@ -107,11 +169,13 @@
     saving = true;
     error = '';
     message = '';
+    invalidateJellyfinTest();
     try {
       const saved = await api.saveSettings(payload);
       form = structuredClone(saved);
       skipText = saved.skip_dates.join(', ');
       savedSnapshot = JSON.stringify(saved);
+      clearJellyfinKey = false;
       message = 'Settings saved.';
     } catch (exc) {
       error = exc instanceof Error ? exc.message : String(exc);
@@ -154,8 +218,80 @@
   <section class="panel">
     <div class="panel-head">
       <div>
-        <h3>Queue timing</h3>
-        <p class="section-help">Pause between stages of the same full-run item.</p>
+        <h3>Jellyfin</h3>
+        <p class="section-help">
+          Browse Jellyfin libraries for sources and deliver completed full-run outputs beside the
+          original media file as a new version.
+        </p>
+      </div>
+    </div>
+    <div class="form-grid">
+      <label class="field">
+        <span class="option-label">Jellyfin URL</span>
+        <input
+          type="url"
+          placeholder="http://jellyfin.example:8096"
+          bind:value={form.jellyfin.url}
+          oninput={jellyfinUrlEdited}
+          disabled={saving}
+        />
+        <span class="option-help">
+          Base URL of the Jellyfin server. Leave blank to disable Jellyfin integration.
+        </span>
+      </label>
+      <label class="field">
+        <span class="option-label">API key</span>
+        <input
+          type="password"
+          autocomplete="new-password"
+          placeholder={state.jellyfin.api_key_set
+            ? 'Saved — leave blank to keep'
+            : 'Jellyfin API key'}
+          bind:value={form.jellyfin.api_key}
+          oninput={jellyfinKeyEdited}
+          disabled={saving}
+        />
+        <span class="option-help">
+          Used for browsing, source downloads and the Enhancia plugin delivery endpoint. Stored
+          server-side and not returned to the browser after saving.
+        </span>
+      </label>
+    </div>
+    {#if state.jellyfin.api_key_set}
+      <label class="checkbox-field">
+        <input type="checkbox" bind:checked={clearJellyfinKey} disabled={saving} />
+        Remove saved API key on save
+      </label>
+    {/if}
+    <div class="actions-row jellyfin-test-row">
+      <button
+        type="button"
+        class="secondary"
+        disabled={saving ||
+          jellyfinTesting ||
+          (clearJellyfinKey && !form.jellyfin.api_key.trim())}
+        onclick={testJellyfin}
+      >
+        {jellyfinTesting ? 'Testing…' : 'Test connection'}
+      </button>
+      {#if jellyfinTestMessage}
+        <p class="success small">{jellyfinTestMessage}</p>
+      {/if}
+      {#if jellyfinTestError}
+        <p class="error small">{jellyfinTestError}</p>
+      {/if}
+    </div>
+    <p class="muted small jellyfin-plugin-note">
+      Delivering results back to Jellyfin requires the native Enhancia Jellyfin plugin (12.4)
+      installed on the Jellyfin server. Sources and previews work without the plugin.
+    </p>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h3>Inter-stage delay</h3>
+        <p class="section-help">Pause between stages of the same full-run job.</p>
       </div>
     </div>
     <div class="form-grid">
@@ -172,7 +308,7 @@
       <div>
         <h3>Time windows</h3>
         <p class="section-help">
-          Limits normal-queue stages only. Priority and preview items always bypass the schedule.
+          Limits normal-queue stages only. Priority jobs and preview renders always bypass the schedule.
         </p>
       </div>
     </div>
@@ -257,7 +393,7 @@
         <div class="subsection-head">
           <div>
             <h4>Skip dates</h4>
-            <p class="section-help">No restricted work on these calendar dates, in the timezone above.</p>
+            <p class="section-help">No normal-queue jobs on these calendar dates, in the timezone above.</p>
           </div>
         </div>
         <label class="field">
@@ -275,7 +411,7 @@
         <div class="subsection-head">
           <div>
             <h4>One-off windows</h4>
-            <p class="section-help">Extra openings for a single date; end before start crosses midnight.</p>
+            <p class="section-help">One-off windows for a single date; end before start crosses midnight.</p>
           </div>
           {#if form.extra_windows.length > 0}
             <span class="count">{form.extra_windows.length}</span>
@@ -284,7 +420,7 @@
         {#if form.extra_windows.length === 0}
           <div class="empty-state compact">
             <strong>No one-off windows defined.</strong>
-            <p>Add an extra opening for a specific date.</p>
+            <p>Add a one-off window for a specific date.</p>
           </div>
         {/if}
         {#each form.extra_windows as entry, index (entry)}
@@ -307,7 +443,7 @@
             <button
               type="button"
               class="icon-button danger"
-              title="Remove extra window"
+              title="Remove one-off window"
               aria-label={`Remove one-off window ${index + 1}`}
               onclick={() => removeExtraWindow(index)}
             >
@@ -321,7 +457,7 @@
       </div>
     {:else}
       <p class="muted small">
-        Enable the schedule to configure timezone, weekly windows, skip dates and one-off openings.
+        Enable the schedule to configure timezone, weekly windows, skip dates and one-off windows.
       </p>
     {/if}
   </section>
@@ -589,5 +725,19 @@
     .window-times {
       flex-wrap: wrap;
     }
+  }
+
+  .jellyfin-test-row {
+    align-items: center;
+    margin-top: 0.65rem;
+  }
+
+  .jellyfin-test-row p {
+    margin: 0;
+    flex: 1 1 220px;
+  }
+
+  .jellyfin-plugin-note {
+    margin: 0.55rem 0 0;
   }
 </style>

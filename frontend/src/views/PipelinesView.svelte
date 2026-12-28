@@ -1,6 +1,7 @@
 <script lang="ts">
   import { get } from 'svelte/store';
   import { api } from '../lib/api';
+  import { pipelineLabel } from '../lib/format';
   import StagesEditor from '../lib/components/StagesEditor.svelte';
   import { navigate, route } from '../lib/router';
   import type { AppState, StageSpec } from '../lib/types';
@@ -9,16 +10,18 @@
 
   let selectedId: string | null = null;
   let creating = false;
-  let name = '';
+  let technicalName = '';
+  let displayName = '';
   let stages: StageSpec[] = [];
   let error = '';
   let message = '';
   let saving = false;
   let deletedIds = new Set<string>();
   let revision = 0;
+  let draftToken = 0;
   let loadedKey = '';
   let pendingCreatedId: string | null = null;
-  let baseline = JSON.stringify({ name: '', stages: [] });
+  let baseline = JSON.stringify({ technicalName: '', displayName: '', stages: [] });
 
   $: workers = state.workers;
   $: workerSchemas = workers.map((worker) => worker.schema);
@@ -30,7 +33,7 @@
     routeView === 'setup' && routeSetupTab === 'pipelines' ? $route.pipelineId : null;
   $: routeNew =
     routeView === 'setup' && routeSetupTab === 'pipelines' && $route.pipelineNew;
-  $: currentSnapshot = JSON.stringify({ name, stages });
+  $: currentSnapshot = JSON.stringify({ technicalName, displayName, stages });
   $: dirty = currentSnapshot !== baseline;
   $: syncRouteSelection(routeView, routeSetupTab, routeId, routeNew, liveIds);
 
@@ -45,12 +48,14 @@
     if (requestedNew) {
       if (loadedKey !== 'new') {
         loadedKey = 'new';
+        draftToken += 1;
         revision += 1;
         creating = true;
         selectedId = null;
-        name = '';
+        technicalName = '';
+        displayName = '';
         stages = [];
-        baseline = JSON.stringify({ name, stages });
+        baseline = JSON.stringify({ technicalName, displayName, stages });
         error = '';
         message = '';
       }
@@ -67,12 +72,14 @@
     if (!targetId) {
       if (loadedKey !== '') {
         loadedKey = '';
+        draftToken += 1;
         revision += 1;
         creating = false;
         selectedId = null;
-        name = '';
+        technicalName = '';
+        displayName = '';
         stages = [];
-        baseline = JSON.stringify({ name, stages });
+        baseline = JSON.stringify({ technicalName, displayName, stages });
       }
       return;
     }
@@ -105,12 +112,14 @@
   function loadPipelineState(id: string) {
     const pipeline = state.pipelines.find((entry) => entry.id === id);
     if (!pipeline) return;
+    draftToken += 1;
     revision += 1;
     selectedId = id;
     creating = false;
-    name = pipeline.name;
+    technicalName = pipeline.technical_name;
+    displayName = pipeline.display_name ?? '';
     stages = JSON.parse(JSON.stringify(pipeline.stages)) as StageSpec[];
-    baseline = JSON.stringify({ name, stages });
+    baseline = JSON.stringify({ technicalName, displayName, stages });
     error = '';
     message = '';
   }
@@ -125,30 +134,29 @@
   }
 
   async function save() {
-    const requestRevision = revision;
+    const requestDraft = draftToken;
     const wasCreating = creating;
     const targetId = selectedId;
-    const saveName = name;
+    const saveTechnicalName = technicalName;
+    const saveDisplayName = displayName.trim() || null;
     const saveStages = JSON.parse(JSON.stringify(stages)) as StageSpec[];
     saving = true;
     error = '';
     message = '';
     try {
       if (wasCreating) {
-        const pipeline = await api.createPipeline(saveName, saveStages);
-        if (
-          revision === requestRevision &&
-          creating === wasCreating &&
-          loadedKey === 'new'
-        ) {
+        const pipeline = await api.createPipeline(saveTechnicalName, saveDisplayName, saveStages);
+        if (draftToken === requestDraft && creating && loadedKey === 'new') {
+          draftToken += 1;
           revision += 1;
           creating = false;
           selectedId = pipeline.id;
           loadedKey = pipeline.id;
           pendingCreatedId = pipeline.id;
-          name = pipeline.name;
+          technicalName = pipeline.technical_name;
+          displayName = pipeline.display_name ?? '';
           stages = JSON.parse(JSON.stringify(pipeline.stages)) as StageSpec[];
-          baseline = JSON.stringify({ name, stages });
+          baseline = JSON.stringify({ technicalName, displayName, stages });
           message = 'Pipeline created.';
           navigate(
             {
@@ -161,16 +169,22 @@
           );
         }
       } else if (targetId) {
-        const pipeline = await api.updatePipeline(targetId, { name: saveName, stages: saveStages });
+        const pipeline = await api.updatePipeline(targetId, {
+          technical_name: saveTechnicalName,
+          display_name: saveDisplayName,
+          stages: saveStages,
+        });
         if (
-          revision === requestRevision &&
+          draftToken === requestDraft &&
           !creating &&
           selectedId === targetId &&
           loadedKey === targetId
         ) {
-          name = pipeline.name;
+          revision += 1;
+          technicalName = pipeline.technical_name;
+          displayName = pipeline.display_name ?? '';
           stages = JSON.parse(JSON.stringify(pipeline.stages)) as StageSpec[];
-          baseline = JSON.stringify({ name, stages });
+          baseline = JSON.stringify({ technicalName, displayName, stages });
           message = 'Pipeline saved.';
         }
       }
@@ -183,7 +197,7 @@
 
   async function removeSelected() {
     if (!selectedId) return;
-    if (!confirm(`Delete pipeline "${name}"? Queued and history snapshots are not affected.`)) return;
+    if (!confirm(`Delete pipeline "${pipelineLabel({ technical_name: technicalName, display_name: displayName })}"? Queued and history snapshots are not affected.`)) return;
     error = '';
     message = '';
     try {
@@ -191,6 +205,7 @@
       await api.deletePipeline(removedId);
       const nextDeleted = new Set([...deletedIds, removedId]);
       deletedIds = nextDeleted;
+      draftToken += 1;
       revision += 1;
       const remaining = state.pipelines.filter((pipeline) => !nextDeleted.has(pipeline.id));
       const next = remaining[0] ?? null;
@@ -198,15 +213,17 @@
       if (next) {
         loadedKey = next.id;
         selectedId = next.id;
-        name = next.name;
+        technicalName = next.technical_name;
+        displayName = next.display_name ?? '';
         stages = JSON.parse(JSON.stringify(next.stages)) as StageSpec[];
-        baseline = JSON.stringify({ name, stages });
+        baseline = JSON.stringify({ technicalName, displayName, stages });
       } else {
         loadedKey = '';
         selectedId = null;
-        name = '';
+        technicalName = '';
+        displayName = '';
         stages = [];
-        baseline = JSON.stringify({ name, stages });
+        baseline = JSON.stringify({ technicalName, displayName, stages });
       }
       navigate(
         { view: 'setup', setupTab: 'pipelines', pipelineId: next?.id ?? null, pipelineNew: false },
@@ -223,10 +240,12 @@
   <div class="split-layout pipeline-layout">
     <aside class="panel list-panel">
       <div class="list-panel-head">
-        <h3>Definitions</h3>
+        <h3>Pipelines</h3>
         <div class="list-panel-actions">
           <span class="count">{livePipelines.length}</span>
-          <button type="button" class="primary small" onclick={startNew}>+ New pipeline</button>
+          <button type="button" class="primary small" disabled={saving} onclick={startNew}>
+            + New pipeline
+          </button>
         </div>
       </div>
       {#if livePipelines.length === 0}
@@ -243,7 +262,7 @@
             class:active={!creating && selectedId === pipeline.id}
             onclick={() => selectPipeline(pipeline.id)}
           >
-            <strong>{pipeline.name}</strong>
+            <strong>{pipelineLabel(pipeline)}</strong>
             <span class="pipeline-meta">
               <span class="stage-pill">{pipeline.stages.length} stage{pipeline.stages.length === 1 ? '' : 's'}</span>
             </span>
@@ -261,23 +280,36 @@
 
         <div class="form-row identity-row">
           <label class="field">
-            <span class="option-label">Name</span>
+            <span class="option-label">Technical name</span>
             <input
               type="text"
-              bind:value={name}
-              placeholder="e.g. DVD Restoration"
+              bind:value={technicalName}
+              placeholder="e.g. Upscale 4x"
+              disabled={saving}
               oninput={() => (revision += 1)}
             />
+            <span class="option-help">Used for the output filename suffix <code> - Enhanced (name)</code>.</span>
+          </label>
+          <label class="field">
+            <span class="option-label">Display name (optional)</span>
+            <input
+              type="text"
+              bind:value={displayName}
+              placeholder="e.g. DVD Restoration"
+              disabled={saving}
+              oninput={() => (revision += 1)}
+            />
+            <span class="option-help">Shown in pickers and history; falls back to the technical name.</span>
           </label>
           {#if !creating && current}
             <div class="field slug-field">
-              <span class="option-label">Slug (fixed)</span>
+              <span class="option-label">Folder (fixed)</span>
               <code class="readonly-value">{current.slug}</code>
             </div>
           {/if}
         </div>
         <p class="muted small editor-note">
-          Stages run in order. Removing or reordering stages only affects items added afterwards.
+          Stages run in order. Removing or reordering stages only affects jobs added afterwards.
         </p>
 
         <StagesEditor

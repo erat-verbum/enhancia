@@ -3,6 +3,7 @@
   import { api } from '../api';
   import type { CompareOption } from '../compare';
   import { formatClock } from '../format';
+  import type { CompareRoute } from '../router';
   import Icon from './Icon.svelte';
   import type { ProxyInfo } from '../types';
 
@@ -14,6 +15,7 @@
   export let rightOffset = 0;
   export let choices: CompareOption[] = [];
   export let onclose: () => void;
+  export let onchange: (next: CompareRoute) => void = () => {};
 
   let videoEl: HTMLVideoElement;
   let canvasEl: HTMLCanvasElement;
@@ -49,15 +51,35 @@
   let lastPanY = 0;
   let selectedLeftKey = '';
   let selectedRightKey = '';
-  let choicesReady = false;
+  let mounted = false;
+  let previousSidesKey = '';
 
   const WINDOW_SECONDS = 30;
+  const INTERACTIVE_SELECTOR = [
+    'button',
+    'a[href]',
+    'summary',
+    'input',
+    'select',
+    'textarea',
+    '[contenteditable]',
+    '[role="button"]',
+    '[role="link"]',
+    '[role="menuitem"]',
+    '[role="option"]',
+    '[role="checkbox"]',
+    '[role="switch"]',
+    '[role="tab"]',
+    '[role="slider"]',
+  ].join(', ');
 
-  $: if (!choicesReady && choices.length > 0) {
-    selectedLeftKey = findChoiceKey(left, leftOffset) ?? '';
-    selectedRightKey = findChoiceKey(right, rightOffset) ?? '';
-    choicesReady = true;
+  $: sidesKey = `${left}\n${right}\n${leftOffset}\n${rightOffset}`;
+  $: if (mounted && sidesKey !== previousSidesKey) {
+    previousSidesKey = sidesKey;
+    syncChoiceKeys();
+    reloadComparisonPreservingView();
   }
+  $: if (choices.length > 0) syncChoiceKeys();
 
   function findChoiceKey(relpath: string, offset: number): string | null {
     const match = choices.find(
@@ -66,10 +88,37 @@
     return match?.key ?? null;
   }
 
+  function syncChoiceKeys() {
+    selectedLeftKey = findChoiceKey(left, leftOffset) ?? '';
+    selectedRightKey = findChoiceKey(right, rightOffset) ?? '';
+  }
+
   function currentChoice(
     key: string, relpath: string, label: string, offset: number,
   ): CompareOption {
     return choices.find((choice) => choice.key === key) ?? { key, relpath, label, offset };
+  }
+
+  function publishSides(nextLeft: CompareOption, nextRight: CompareOption) {
+    const next: CompareRoute = {
+      left: nextLeft.relpath,
+      right: nextRight.relpath,
+      leftLabel: nextLeft.label,
+      rightLabel: nextRight.label,
+      leftOffset: nextLeft.offset,
+      rightOffset: nextRight.offset,
+    };
+    if (
+      next.left === left &&
+      next.right === right &&
+      next.leftLabel === leftLabel &&
+      next.rightLabel === rightLabel &&
+      next.leftOffset === leftOffset &&
+      next.rightOffset === rightOffset
+    ) {
+      return;
+    }
+    onchange(next);
   }
 
   function reloadComparisonPreservingView() {
@@ -87,61 +136,24 @@
     if (side === 'left') {
       if (key === selectedLeftKey) return;
       if (key === selectedRightKey) {
-        left = choice.relpath;
-        leftLabel = choice.label;
-        leftOffset = choice.offset;
-        selectedLeftKey = choice.key;
-        right = oldLeft.relpath;
-        rightLabel = oldLeft.label;
-        rightOffset = oldLeft.offset;
-        selectedRightKey = oldLeft.key;
+        publishSides(choice, oldLeft);
       } else {
-        left = choice.relpath;
-        leftLabel = choice.label;
-        leftOffset = choice.offset;
-        selectedLeftKey = choice.key;
-        right = oldRight.relpath;
-        rightLabel = oldRight.label;
-        rightOffset = oldRight.offset;
-        selectedRightKey = oldRight.key;
+        publishSides(choice, oldRight);
       }
     } else {
       if (key === selectedRightKey) return;
       if (key === selectedLeftKey) {
-        right = choice.relpath;
-        rightLabel = choice.label;
-        rightOffset = choice.offset;
-        selectedRightKey = choice.key;
-        left = oldRight.relpath;
-        leftLabel = oldRight.label;
-        leftOffset = oldRight.offset;
-        selectedLeftKey = oldRight.key;
+        publishSides(oldRight, choice);
       } else {
-        right = choice.relpath;
-        rightLabel = choice.label;
-        rightOffset = choice.offset;
-        selectedRightKey = choice.key;
-        left = oldLeft.relpath;
-        leftLabel = oldLeft.label;
-        leftOffset = oldLeft.offset;
-        selectedLeftKey = oldLeft.key;
+        publishSides(oldLeft, choice);
       }
     }
-    reloadComparisonPreservingView();
   }
 
   function swapSides() {
     const oldLeft = currentChoice(selectedLeftKey, left, leftLabel, leftOffset);
     const oldRight = currentChoice(selectedRightKey, right, rightLabel, rightOffset);
-    left = oldRight.relpath;
-    leftLabel = oldRight.label;
-    leftOffset = oldRight.offset;
-    selectedLeftKey = oldRight.key;
-    right = oldLeft.relpath;
-    rightLabel = oldLeft.label;
-    rightOffset = oldLeft.offset;
-    selectedRightKey = oldLeft.key;
-    reloadComparisonPreservingView();
+    publishSides(oldRight, oldLeft);
   }
 
   function currentAbsolute(): number {
@@ -490,18 +502,32 @@
     zoom = Math.max(1, Math.min(5, zoom - event.deltaY * 0.002));
   }
 
+  function hasOpenSelect(target: HTMLElement | null): boolean {
+    const select = target?.closest('select');
+    if (!select) return false;
+    try {
+      return select.matches(':open');
+    } catch {
+      return false;
+    }
+  }
+
   function handleKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented) return;
+    const target = event.target instanceof HTMLElement ? event.target : null;
     if (event.key === 'Escape') {
+      if (
+        hasOpenSelect(target) ||
+        (target &&
+          (target.isContentEditable ||
+            Boolean(target.closest('textarea, [contenteditable], input[type="text"], input[type="search"], input[type="url"], input[type="number"]'))))
+      ) {
+        return;
+      }
       onclose();
       return;
     }
-    const target = event.target as HTMLElement | null;
-    if (
-      target &&
-      (['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName) || target.isContentEditable)
-    ) {
-      return;
-    }
+    if (target && (target.isContentEditable || target.closest(INTERACTIVE_SELECTOR))) return;
     if (event.key === ' ') {
       event.preventDefault();
       togglePlay();
@@ -518,6 +544,9 @@
   }
 
   onMount(() => {
+    previousSidesKey = `${left}\n${right}\n${leftOffset}\n${rightOffset}`;
+    syncChoiceKeys();
+    mounted = true;
     void loadProxy(0, false);
     raf = requestAnimationFrame(loop);
     window.addEventListener('keydown', handleKeydown);
@@ -624,7 +653,7 @@
         onerror={() => {
           if (activeMediaToken !== loadToken) return;
           loading = false;
-          error = 'The browser could not load the comparison clip.';
+          error = 'The browser could not load the compare video.';
         }}
         playsinline
         preload="auto"
@@ -632,7 +661,7 @@
       {#if loading}
         <div class="canvas-overlay">
           <div class="spinner"></div>
-          <span>Preparing clip…</span>
+          <span>Preparing compare video…</span>
         </div>
       {/if}
       {#if error}
@@ -679,7 +708,7 @@
             class:active-tool={loopPlayback}
             aria-pressed={loopPlayback}
             disabled={loading}
-            title="Loop the current comparison clip (L)"
+            title="Loop the compare video (L)"
             onclick={() => (loopPlayback = !loopPlayback)}
           >
             🔁 Loop
@@ -711,8 +740,8 @@
           <label class="inline-field small">
             Audio
             <select bind:value={audioMode} onchange={changeAudio} disabled={loading}>
-              <option value="original">Original ({leftLabel})</option>
-              <option value="output">Output ({rightLabel})</option>
+              <option value="original">Left ({leftLabel})</option>
+              <option value="output">Right ({rightLabel})</option>
               <option value="muted">Muted</option>
             </select>
           </label>
@@ -725,7 +754,7 @@
           Drag on the image to move the divider, or toggle Pan to drag/pan (works on touch).
           Alt-drag (or right-drag) also pans when zoomed. Ctrl+wheel zooms, or plain wheel zooms
           while Pan mode is enabled. Space plays/pauses, ←/→ steps frames, and L toggles looping.
-          Seeking outside the current 30-second window prepares a new clip.
+          Seeking outside the current 30-second window prepares a new compare video.
         </p>
       </details>
     </div>

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="enhancia-mark-gradient" x1="3.8" y1="20.2" x2="20.9" y2="2.4" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#69a7ff"/>
+      <stop offset="1" stop-color="#3f86f5"/>
+    </linearGradient>
+  </defs>
+  <path d="M3.8 20.2 14 10" stroke="url(#enhancia-mark-gradient)" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M17.5 2.4Q17.5 5.8 20.9 5.8Q17.5 5.8 17.5 9.2Q17.5 5.8 14.1 5.8Q17.5 5.8 17.5 2.4Z" fill="url(#enhancia-mark-gradient)"/>
+  <path d="M10.8 2.5Q10.8 4.3 12.6 4.3Q10.8 4.3 10.8 6.1Q10.8 4.3 9 4.3Q10.8 4.3 10.8 2.5Z" fill="url(#enhancia-mark-gradient)" opacity="0.85"/>
+  <path d="M20.6 10.9Q20.6 12.6 22.3 12.6Q20.6 12.6 20.6 14.3Q20.6 12.6 18.9 12.6Q20.6 12.6 20.6 10.9Z" fill="url(#enhancia-mark-gradient)" opacity="0.85"/>
+</svg>

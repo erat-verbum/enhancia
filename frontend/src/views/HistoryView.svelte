@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import WorkRow from '../lib/components/WorkRow.svelte';
-  import { isTerminal } from '../lib/format';
+  import { basename, isTerminal, pipelineLabel } from '../lib/format';
   import { navigate } from '../lib/router';
   import { openCompare } from '../lib/stores';
   import type { ActionMenuItem, AppState, Item } from '../lib/types';
@@ -35,7 +35,7 @@
       item.label.toLowerCase().includes(needle) ||
       item.source_relpath.toLowerCase().includes(needle) ||
       item.output_relpath.toLowerCase().includes(needle) ||
-      item.pipeline_snapshot.name.toLowerCase().includes(needle)
+      pipelineLabel(item.pipeline_snapshot).toLowerCase().includes(needle) || item.pipeline_snapshot.technical_name?.toLowerCase().includes(needle)
     );
   });
 
@@ -59,23 +59,29 @@
   }
 
   function remove(item: Item) {
-    if (!confirm(`Delete the record for "${item.label}"? Output files stay in the library.`)) return;
+    if (!confirm(`Delete job "${item.label}"? Its output files stay in the library.`)) return;
     error = '';
     return withBusy(item, () => api.deleteItem(item.id));
   }
 
+  function retryDelivery(item: Item) {
+    error = '';
+    return withBusy(item, () => api.retryJellyfinDelivery(item.id));
+  }
+
   function compare(item: Item) {
+    if (!item.can_rerun) return;
     openCompare({
       left: item.source_relpath,
       right: item.output_relpath,
-      leftLabel: 'Original',
-      rightLabel: item.pipeline_snapshot.name,
+      leftLabel: `Source (${basename(item.source_relpath)})`,
+      rightLabel: pipelineLabel(item.pipeline_snapshot),
     });
   }
 
   function historyMenu(item: Item): ActionMenuItem[] {
     const items: ActionMenuItem[] = [];
-    if (item.status === 'completed') {
+    if (item.status === 'completed' && item.can_rerun) {
       items.push({ label: 'Compare', onSelect: () => compare(item) });
     }
     if (item.can_rerun) {
@@ -94,9 +100,18 @@
         },
       });
     }
+    if (item.can_retry_jellyfin) {
+      items.push({
+        label: 'Retry Jellyfin delivery',
+        disabled: busyIds.has(item.id),
+        onSelect: () => {
+          void retryDelivery(item);
+        },
+      });
+    }
     if (item.can_delete) {
       items.push({
-        label: 'Delete record',
+        label: 'Delete job',
         danger: true,
         disabled: busyIds.has(item.id),
         onSelect: () => {
@@ -114,7 +129,7 @@
       <h3>History</h3>
       <span class="muted small">
         {terminalItems.length === 0
-          ? 'Completed, failed, and cancelled full runs appear here.'
+          ? 'Completed, failed, and cancelled full-run jobs appear here.'
           : `${terminalItems.length} finished job${terminalItems.length === 1 ? '' : 's'}`}
       </span>
     </div>
@@ -155,7 +170,7 @@
             class="primary small"
             onclick={() => navigate({ view: 'work', newJob: true, jobSource: null })}
           >
-            New work
+            New job
           </button>
         {/if}
       </div>

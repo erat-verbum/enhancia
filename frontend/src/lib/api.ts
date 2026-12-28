@@ -1,5 +1,10 @@
 import type {
+  CandidateDraft,
   CandidateInput,
+  JellyfinItem,
+  JellyfinItemPage,
+  JellyfinLibrary,
+  JellyfinTestResult,
   LibraryListing,
   Pipeline,
   ProxyInfo,
@@ -43,6 +48,15 @@ export function cleanStages(stages: StageSpec[]): StageSpec[] {
   }));
 }
 
+export function candidatePayload(
+  candidate: CandidateDraft,
+  fallbackLabel: string,
+): CandidateInput {
+  const label = candidate.label.trim() || fallbackLabel;
+  if (candidate.mode === 'template') return { label, pipeline_id: candidate.pipeline_id };
+  return { label, stages: cleanStages(candidate.stages) };
+}
+
 export const api = {
   library: (path = '') =>
     request<LibraryListing>(`/api/library?path=${encodeURIComponent(path)}`),
@@ -51,9 +65,19 @@ export const api = {
   deleteLibraryFile: (path: string) =>
     request<void>(`/api/library/file?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
 
-  createPipeline: (name: string, stages: StageSpec[]) =>
-    request<Pipeline>('/api/pipelines', json('POST', { name, stages: cleanStages(stages) })),
-  updatePipeline: (id: string, payload: { name?: string; stages?: StageSpec[] }) => {
+  createPipeline: (technicalName: string, displayName: string | null, stages: StageSpec[]) =>
+    request<Pipeline>(
+      '/api/pipelines',
+      json('POST', {
+        technical_name: technicalName,
+        display_name: displayName || null,
+        stages: cleanStages(stages),
+      }),
+    ),
+  updatePipeline: (
+    id: string,
+    payload: { technical_name?: string; display_name?: string | null; stages?: StageSpec[] },
+  ) => {
     const body: Record<string, unknown> = { ...payload };
     if (payload.stages) body.stages = cleanStages(payload.stages);
     return request<Pipeline>(`/api/pipelines/${id}`, json('PUT', body));
@@ -66,6 +90,7 @@ export const api = {
     queue: string,
     output_name?: string,
     source_name?: string,
+    jellyfin_rename_original = false,
   ) =>
     request(
       '/api/items',
@@ -75,6 +100,7 @@ export const api = {
         queue,
         output_name: output_name || null,
         source_name: source_name || null,
+        jellyfin_rename_original,
       }),
     ),
   uploadItem: (
@@ -95,7 +121,12 @@ export const api = {
   },
   patchItem: (
     id: string,
-    payload: { pipeline_id?: string | null; stages?: StageSpec[]; output_name?: string },
+    payload: {
+      pipeline_id?: string | null;
+      stages?: StageSpec[];
+      output_name?: string;
+      jellyfin_rename_original?: boolean;
+    },
   ) => {
     const body: Record<string, unknown> = { ...payload };
     if (payload.stages) body.stages = cleanStages(payload.stages);
@@ -113,6 +144,26 @@ export const api = {
 
   saveSettings: (settings: Settings) => request<Settings>('/api/settings', json('PUT', settings)),
 
+  jellyfinLibraries: () => request<JellyfinLibrary[]>('/api/jellyfin/libraries'),
+  jellyfinItems: (libraryId: string, search = '', start = 0, limit = 50) => {
+    const params = new URLSearchParams({
+      library_id: libraryId,
+      search,
+      start: String(start),
+      limit: String(limit),
+    });
+    return request<JellyfinItemPage>(`/api/jellyfin/items?${params.toString()}`);
+  },
+  jellyfinItem: (itemId: string) =>
+    request<JellyfinItem>(`/api/jellyfin/items/${encodeURIComponent(itemId)}`),
+  testJellyfin: (url?: string, apiKey?: string) =>
+    request<JellyfinTestResult>(
+      '/api/jellyfin/test',
+      json('POST', { url: url || null, api_key: apiKey || null }),
+    ),
+  retryJellyfinDelivery: (itemId: string) =>
+    request(`/api/items/${itemId}/jellyfin-retry`, { method: 'POST' }),
+
   uploadLibraryFile: (file: File, source_name?: string) => {
     const params = new URLSearchParams({ filename: file.name });
     if (source_name) params.set('source_name', source_name);
@@ -126,6 +177,7 @@ export const api = {
   createPreviewSession: (payload: {
     source_relpath?: string;
     source_url?: string;
+    source_jellyfin_id?: string;
     source_name?: string;
     timestamp: number;
     duration: number;

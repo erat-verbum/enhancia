@@ -10,6 +10,7 @@ const base: Settings = {
   extra_windows: [],
   inter_stage_delay_seconds: 0,
   workers: {},
+  jellyfin: { url: '', api_key: '' },
 };
 
 function settings(overrides: Partial<Settings>): Settings {
@@ -43,7 +44,7 @@ describe('describeSchedule', () => {
 
     const closed = describeSchedule(config, new Date('2026-01-04T18:00:00Z'));
     expect(closed.tone).toBe('closed');
-    expect(closed.detail).toContain('Next opens Tomorrow at 09:00');
+    expect(closed.detail).toContain('Next window opens Tomorrow at 09:00');
   });
 
   it('handles crossing-midnight windows and skip dates', () => {
@@ -53,7 +54,7 @@ describe('describeSchedule', () => {
     });
     expect(describeSchedule(config, new Date('2026-01-06T03:00:00Z')).tone).toBe('open');
     const closed = describeSchedule(config, new Date('2026-01-05T12:00:00Z'));
-    expect(closed.detail).toContain('Next opens Today at 23:00');
+    expect(closed.detail).toContain('Next window opens Today at 23:00');
     expect(closed.detail).toContain('next day');
 
     const skipped = settings({
@@ -61,7 +62,7 @@ describe('describeSchedule', () => {
       skip_dates: ['2026-01-05'],
     });
     const afterSkip = describeSchedule(skipped, new Date('2026-01-05T12:00:00Z'));
-    expect(afterSkip.detail).toContain('Next opens Mon at 23:00');
+    expect(afterSkip.detail).toContain('Next window opens Mon at 23:00');
   });
 
   it('applies the configured timezone', () => {
@@ -80,7 +81,19 @@ describe('describeSchedule', () => {
       extra_windows: [{ date: '2026-01-07', start: '18:00', end: '20:00' }],
     });
     const summary = describeSchedule(config, new Date('2026-01-05T12:00:00Z'));
-    expect(summary.detail).toContain('Next opens Wed at 18:00');
+    expect(summary.detail).toContain('Next window opens Wed at 18:00');
+  });
+
+  it('mentions the timezone when no window opens in the next week', () => {
+    const summary = describeSchedule(
+      settings({
+        schedule_enabled: true,
+        weekly_windows: [{ days: [], start: '09:00', end: '17:00' }],
+      }),
+      new Date('2026-01-05T12:00:00Z'),
+    );
+    expect(summary.tone).toBe('closed');
+    expect(summary.detail).toBe('No window opens in the next week (UTC).');
   });
 
   it('warns about an invalid timezone', () => {

@@ -3,6 +3,8 @@ name = "enhancia-server"
 version = "0.1.0"
 description = "Orchestrator and web GUI for enhancia video processing workers"
 requires-python = ">=3.12"
+license = { text = "MIT" }
+classifiers = ["License :: OSI Approved :: MIT License"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
