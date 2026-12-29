@@ -162,6 +162,12 @@ class FakeJellyfin:
                     except ValueError:
                         self._send_json(400, {"detail": "bad pagination"})
                         return
+                    sort_by = (query.get("SortBy") or ["SortName"])[0]
+                    sort_order = (query.get("SortOrder") or ["Ascending"])[0].strip().lower()
+                    include_total = (
+                        (query.get("EnableTotalRecordCount") or ["true"])[0].strip().lower()
+                        != "false"
+                    )
                     with outer.lock:
                         rows = [dict(item) for item in outer.items.values()]
                     if parent:
@@ -188,11 +194,24 @@ class FakeJellyfin:
                                 for key in ("Name", "SeriesName")
                             ).lower()
                         ]
-                    rows.sort(key=lambda row: str(row.get("Name") or "").lower())
+                    sort_fields = [
+                        field.strip() for field in sort_by.split(",") if field.strip()
+                    ]
+                    for field in reversed(sort_fields):
+                        rows.sort(
+                            key=lambda row, field=field: outer._sort_key(row, field),
+                            reverse=sort_order == "descending",
+                        )
                     total = len(rows)
                     page = rows[start : start + limit]
                     public = [outer._public_item(row) for row in page]
-                    self._send_json(200, {"Items": public, "TotalRecordCount": total})
+                    self._send_json(
+                        200,
+                        {
+                            "Items": public,
+                            "TotalRecordCount": total if include_total else 0,
+                        },
+                    )
                     return
                 if len(parts) == 2 and parts[0] == "Items":
                     if not (query.get("userId") or [""])[0]:
@@ -631,6 +650,23 @@ class FakeJellyfin:
         with self.lock:
             self.items[item_id] = item
         return item
+
+    @staticmethod
+    def _sort_key(row: dict[str, Any], field: str) -> Any:
+        if field in ("SortName", "Name"):
+            return str(row.get("SortName") or row.get("Name") or "").lower()
+        if field == "ProductionYear":
+            year = row.get("ProductionYear")
+            if isinstance(year, (int, float)):
+                return (1, int(year))
+            return (0, 0)
+        if field in ("IndexNumber", "ParentIndexNumber"):
+            value = row.get(field)
+            return value if isinstance(value, (int, float)) else 0
+        value = row.get(field)
+        if isinstance(value, (int, float)):
+            return value
+        return str(value or "").lower()
 
     def _public_item(self, item: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key, value in item.items() if key != "_library"}

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -18,6 +19,18 @@ from .paths import (
 )
 
 ITEM_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+BROWSING_ITEM_TYPES = {
+    "all": "Movie,Episode,Video,MusicVideo,HomeVideo",
+    "movies": "Movie",
+    "episodes": "Episode",
+    "other": "Video,MusicVideo,HomeVideo",
+}
+BROWSING_SORTS = {
+    "name": ("SortName", "Ascending"),
+    "year": ("ProductionYear,SortName", "Descending"),
+    "recent": ("DateCreated", "Descending"),
+}
+FOLDERS_CACHE_SECONDS = 60.0
 
 
 class JellyfinError(Exception):
@@ -140,6 +153,27 @@ def _is_valid_item_id(value: Any) -> str | None:
         return None
 
 
+def source_fingerprint(raw: dict[str, Any]) -> str | None:
+    """Return a stable identity for a Jellyfin media source's current file contents."""
+    parts: dict[str, Any] = {}
+    size = raw.get("Size")
+    if isinstance(size, (int, float)) and not isinstance(size, bool) and size >= 0:
+        parts["size"] = int(size)
+    for key in ("ETag", "Etag", "etag"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            parts["etag"] = value.strip()
+            break
+    for key in ("DateModified", "LastModified", "ModifiedDate"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            parts["modified"] = value.strip()
+            break
+    if not parts:
+        return None
+    return json.dumps(parts, sort_keys=True, separators=(",", ":"))
+
+
 def item_sources(item: dict[str, Any]) -> list[dict[str, Any]]:
     """Return normalized media source/version records with their internal paths."""
     item_id = _is_valid_item_id(item.get("Id"))
@@ -175,6 +209,7 @@ def item_sources(item: dict[str, Any]) -> list[dict[str, Any]]:
                     "mkv": mkv,
                     "default": source_id == item_id or (bool(primary_path) and path == primary_path),
                     "size": int(size) if isinstance(size, (int, float)) and size >= 0 else None,
+                    "fingerprint": source_fingerprint(raw),
                 }
             )
             seen.add(source_id)
@@ -190,6 +225,7 @@ def item_sources(item: dict[str, Any]) -> list[dict[str, Any]]:
                 "mkv": mkv,
                 "default": True,
                 "size": None,
+                "fingerprint": None,
             }
         )
     return sources
@@ -331,8 +367,16 @@ class JellyfinService:
         settings_provider: Callable[[], dict[str, Any]],
         *,
         timeout: httpx.Timeout | None = None,
+        clock: Callable[[], float] | None = None,
+        folders_cache_seconds: float = FOLDERS_CACHE_SECONDS,
     ):
         self._settings_provider = settings_provider
+        self._clock = clock or time.monotonic
+        self._folders_cache_seconds = max(0.0, folders_cache_seconds)
+        self._folders_cache: dict[
+            tuple[str, str], tuple[float, list[dict[str, Any]]]
+        ] = {}
+        self._folders_lock = asyncio.Lock()
         self.http = httpx.AsyncClient(
             timeout=timeout
             or httpx.Timeout(connect=10.0, read=60.0, write=120.0, pool=10.0)
@@ -420,14 +464,39 @@ class JellyfinService:
 
     # ------------------------------------------------------------------ browsing
 
-    async def list_libraries(self) -> list[dict[str, Any]]:
-        data = await self._json("GET", "/Library/VirtualFolders")
-        if not isinstance(data, list):
-            raise JellyfinRejected("Jellyfin returned an invalid library list")
+    async def _virtual_folders(self, *, refresh: bool = False) -> list[dict[str, Any]]:
+        base_url, api_key = self._config()
+        cache_key = (base_url, api_key)
+        now = self._clock()
+        if not refresh:
+            cached = self._folders_cache.get(cache_key)
+            if cached is not None and cached[0] > now:
+                return [dict(row) for row in cached[1]]
+        async with self._folders_lock:
+            now = self._clock()
+            if not refresh:
+                cached = self._folders_cache.get(cache_key)
+                if cached is not None and cached[0] > now:
+                    return [dict(row) for row in cached[1]]
+            data = await self._json(
+                "GET",
+                "/Library/VirtualFolders",
+                base_url=base_url,
+                api_key=api_key,
+            )
+            if not isinstance(data, list):
+                raise JellyfinRejected("Jellyfin returned an invalid library list")
+            rows = [dict(row) for row in data if isinstance(row, dict)]
+            self._folders_cache[cache_key] = (
+                self._clock() + self._folders_cache_seconds,
+                rows,
+            )
+            return [dict(row) for row in rows]
+
+    async def list_libraries(self, *, refresh: bool = False) -> list[dict[str, Any]]:
+        rows = await self._virtual_folders(refresh=refresh)
         libraries: list[dict[str, Any]] = []
-        for row in data:
-            if not isinstance(row, dict):
-                continue
+        for row in rows:
             name = row.get("Name")
             item_id = row.get("ItemId")
             if not isinstance(name, str) or not isinstance(item_id, str) or not item_id:
@@ -442,6 +511,13 @@ class JellyfinService:
             )
         return sorted(libraries, key=lambda entry: entry["name"].lower())
 
+    @staticmethod
+    def _browsing_choice(value: Any, allowed: dict[str, Any], name: str) -> str:
+        clean = value.strip().lower() if isinstance(value, str) else ""
+        if clean not in allowed:
+            raise ValueError(f"{name} must be one of: {', '.join(allowed)}")
+        return clean
+
     async def list_items(
         self,
         library_id: str,
@@ -449,41 +525,53 @@ class JellyfinService:
         search: str = "",
         start: int = 0,
         limit: int = 50,
+        item_type: str = "all",
+        sort: str = "name",
+        with_total: bool = True,
+        refresh: bool = False,
     ) -> dict[str, Any]:
         library_id = validate_item_id(library_id)
         if start < 0:
             raise ValueError("start must be non-negative")
         limit = max(1, min(int(limit), 100))
+        clean_type = self._browsing_choice(item_type, BROWSING_ITEM_TYPES, "item_type")
+        clean_sort = self._browsing_choice(sort, BROWSING_SORTS, "sort")
+        sort_by, sort_order = BROWSING_SORTS[clean_sort]
         params: dict[str, Any] = {
             "ParentId": library_id,
             "Recursive": "true",
-            "IncludeItemTypes": "Movie,Episode,Video,MusicVideo,HomeVideo",
+            "IncludeItemTypes": BROWSING_ITEM_TYPES[clean_type],
             "Fields": "Path,MediaSources,ProductionYear,SeriesName,SeasonName,IndexNumber,ParentIndexNumber,RunTimeTicks",
-            "SortBy": "SortName",
-            "SortOrder": "Ascending",
+            "SortBy": sort_by,
+            "SortOrder": sort_order,
             "StartIndex": str(start),
             "Limit": str(limit),
             "EnableImages": "false",
             "EnableUserData": "false",
-            "EnableTotalRecordCount": "true",
+            "EnableTotalRecordCount": "true" if with_total else "false",
         }
         if search and search.strip():
             params["SearchTerm"] = search.strip()
-        data = await self._json("GET", "/Items", params=params)
+        data, locations = await asyncio.gather(
+            self._json("GET", "/Items", params=params),
+            self._library_locations(refresh=refresh),
+        )
         if not isinstance(data, dict):
             raise JellyfinRejected("Jellyfin returned an invalid item list")
         raw_items = data.get("Items")
         if not isinstance(raw_items, list):
             raw_items = []
-        locations = await self._library_locations()
         items = [
             summarize_item(row, library_locations=locations)
             for row in raw_items
             if isinstance(row, dict)
         ]
-        total = data.get("TotalRecordCount")
-        if not isinstance(total, int) or total < len(items):
-            total = start + len(items)
+        if with_total:
+            total: int | None = data.get("TotalRecordCount")
+            if not isinstance(total, int) or total < len(items):
+                total = start + len(items)
+        else:
+            total = None
         return {"items": items, "total": total, "start": start, "limit": limit}
 
     async def _item_user_id(self) -> str:
@@ -517,14 +605,10 @@ class JellyfinService:
             raise JellyfinRejected("Jellyfin returned an invalid item")
         return data
 
-    async def _library_locations(self) -> list[str]:
-        data = await self._json("GET", "/Library/VirtualFolders")
-        if not isinstance(data, list):
-            return []
+    async def _library_locations(self, *, refresh: bool = False) -> list[str]:
+        rows = await self._virtual_folders(refresh=refresh)
         locations: list[str] = []
-        for row in data:
-            if not isinstance(row, dict):
-                continue
+        for row in rows:
             raw = row.get("Locations")
             if isinstance(raw, list):
                 locations.extend(loc for loc in raw if isinstance(loc, str) and loc)
@@ -547,6 +631,7 @@ class JellyfinService:
             "source_id": source["id"],
             "filename": filename,
             "canonical_stem": canonical or PurePosixPath(filename).stem,
+            "fingerprint": source.get("fingerprint"),
             "summary": summary,
         }
 
@@ -620,6 +705,7 @@ class JellyfinService:
                         "source_id": source["id"],
                         "filename": filename,
                         "canonical_stem": canonical or PurePosixPath(filename).stem,
+                        "fingerprint": source.get("fingerprint"),
                     }
                 )
             reason = None
@@ -701,6 +787,7 @@ class JellyfinService:
                         "source_id": source["id"],
                         "filename": filename,
                         "canonical_stem": canonical or PurePosixPath(filename).stem,
+                        "fingerprint": source.get("fingerprint"),
                     }
                 ],
             }

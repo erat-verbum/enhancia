@@ -3,6 +3,7 @@ using MediaBrowser.Controller;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace Enhancia.Plugin;
 
@@ -15,5 +16,6 @@ public sealed class EnhanciaServiceRegistrator : IPluginServiceRegistrator
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
         serviceCollection.AddSingleton<IStartupFilter, EnhanciaStartupFilter>();
+        serviceCollection.AddSingleton<IHostedService, EnhanciaStartupRecovery>();
     }
 }

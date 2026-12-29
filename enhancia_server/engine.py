@@ -217,6 +217,7 @@ class Engine:
                     "INSERT INTO settings(key, value) VALUES ('app', ?)",
                     (json.dumps(default_settings()),),
                 )
+        self._migrate_unified_outputs()
         self._recover()
 
     # ------------------------------------------------------------------ clock / settings
@@ -254,6 +255,138 @@ class Engine:
         return settings
 
     # ------------------------------------------------------------------ recovery
+
+    def _migrate_unified_outputs(self) -> None:
+        """Move legacy <pipeline-slug>/outputs/* files into outputs/<pipeline-slug>/."""
+        pattern = re.compile(r"^([^/]+)/outputs/.+$")
+        root = self.config.library_dir.resolve()
+        old_paths: set[str] = set()
+        rows = self.db.fetchall("SELECT id, source_relpath, output_relpath FROM items")
+        preview_rows = self.db.fetchall("SELECT id, source_relpath FROM preview_sessions")
+        for row in rows:
+            for column in ("source_relpath", "output_relpath"):
+                value = row[column]
+                if isinstance(value, str) and pattern.match(value):
+                    old_paths.add(value)
+        for row in preview_rows:
+            value = row["source_relpath"]
+            if isinstance(value, str) and pattern.match(value):
+                old_paths.add(value)
+        if root.is_dir() and not root.is_symlink():
+            reserved_top = {
+                "outputs",
+                "previews",
+                "uploads",
+                "downloads",
+                "jellyfin",
+                WORK_ROOT,
+            }
+            for top in root.iterdir():
+                if (
+                    top.name in reserved_top
+                    or top.name.startswith(".")
+                    or top.is_symlink()
+                    or not top.is_dir()
+                ):
+                    continue
+                legacy_dir = top / "outputs"
+                if legacy_dir.is_symlink() or not legacy_dir.is_dir():
+                    continue
+                try:
+                    library_path(self.config.library_dir, f"{top.name}/outputs")
+                except ValueError:
+                    continue
+                for child in legacy_dir.iterdir():
+                    if child.name.startswith(".") or child.is_symlink():
+                        continue
+                    if child.is_file():
+                        old_paths.add(f"{top.name}/outputs/{child.name}")
+        if not old_paths:
+            return
+        reserved: set[str] = set()
+        for row in rows:
+            value = row["output_relpath"]
+            if isinstance(value, str) and not pattern.match(value):
+                reserved.add(value)
+        mapping: dict[str, str] = {}
+        old_dirs: set[str] = set()
+        for old_rel in sorted(old_paths):
+            match = pattern.match(old_rel)
+            if match is None:
+                continue
+            try:
+                old_path = library_path(self.config.library_dir, old_rel)
+            except ValueError:
+                continue
+            if old_path.is_dir():
+                continue
+            slug = match.group(1)
+            name = PurePosixPath(old_rel).name
+            number = 1
+            while True:
+                if name.lower().endswith(".mkv"):
+                    new_name = _fit_mkv_filename(name, number)
+                elif number == 1:
+                    new_name = name
+                else:
+                    path = PurePosixPath(name)
+                    new_name = f"{path.stem} ({number}){path.suffix}"
+                new_rel = f"outputs/{slug}/{new_name}"
+                if new_rel not in reserved and not (root / new_rel).exists():
+                    break
+                number += 1
+            if old_path.is_file() and not old_path.is_symlink():
+                target = library_path(self.config.library_dir, new_rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    # Rename works on same-filesystem moves even when the source
+                    # file is owned by another user (unlike hard-linking it).
+                    os.rename(old_path, target)
+                except OSError:
+                    continue
+            mapping[old_rel] = new_rel
+            reserved.add(new_rel)
+            old_dirs.add(str(PurePosixPath(old_rel).parent))
+        if not mapping:
+            return
+        with self.db.transaction():
+            for old_rel, new_rel in mapping.items():
+                label = PurePosixPath(new_rel).name
+                self.db.execute(
+                    "UPDATE items SET output_relpath = ? WHERE output_relpath = ?",
+                    (new_rel, old_rel),
+                )
+                self.db.execute(
+                    "UPDATE items SET source_relpath = ?, label = ? WHERE source_relpath = ?",
+                    (new_rel, label, old_rel),
+                )
+                self.db.execute(
+                    "UPDATE preview_sessions SET source_relpath = ? WHERE source_relpath = ?",
+                    (new_rel, old_rel),
+                )
+                old_path = PurePosixPath(old_rel)
+                old_sidecar = root / old_path.parent / f"{old_path.stem}_srts"
+                new_sidecar = root / PurePosixPath(new_rel).parent / f"{old_path.stem}_srts"
+                if (
+                    old_sidecar.is_dir()
+                    and not old_sidecar.is_symlink()
+                    and not new_sidecar.exists()
+                ):
+                    try:
+                        old_sidecar.rename(new_sidecar)
+                    except OSError:
+                        pass
+        for old_dir in sorted(old_dirs, key=lambda value: value.count("/"), reverse=True):
+            for candidate in (root / old_dir, (root / old_dir).parent):
+                try:
+                    if (
+                        candidate.is_dir()
+                        and not candidate.is_symlink()
+                        and not any(candidate.iterdir())
+                    ):
+                        candidate.rmdir()
+                except OSError:
+                    pass
 
     def _recover(self) -> None:
         now = self.now()
@@ -342,7 +475,13 @@ class Engine:
         source_id = session.get("source_jellyfin_source_id") or session.get("source_jellyfin_id")
         jellyfin_item_id = session.get("source_jellyfin_id")
         if isinstance(jellyfin_item_id, str) and jellyfin_item_id and isinstance(source_id, str) and source_id:
-            self._remember_jellyfin_source(jellyfin_item_id, source_id, dest_rel, now=now)
+            self._remember_jellyfin_source(
+                jellyfin_item_id,
+                source_id,
+                dest_rel,
+                now=now,
+                fingerprint=session.get("source_jellyfin_fingerprint"),
+            )
         self._remove_tree(
             f"{WORK_ROOT}/work/sessions/{session['id']}", allow_hidden=True
         )
@@ -375,7 +514,11 @@ class Engine:
         if item.get("jellyfin_item_id"):
             source_id = item.get("jellyfin_source_id") or item["jellyfin_item_id"]
             self._remember_jellyfin_source(
-                item["jellyfin_item_id"], source_id, dest_rel, now=now
+                item["jellyfin_item_id"],
+                source_id,
+                dest_rel,
+                now=now,
+                fingerprint=item.get("jellyfin_source_fingerprint"),
             )
         return True
 
@@ -478,6 +621,7 @@ class Engine:
             "jellyfin_item_id",
             "jellyfin_source_id",
             "jellyfin_source_name",
+            "jellyfin_source_fingerprint",
             "jellyfin_canonical_stem",
             "jellyfin_rename_original",
             "jellyfin_original_path",
@@ -513,6 +657,7 @@ class Engine:
                 stage_index = ?, stages_state = ?, ready_at = ?, error = ?,
                 download_state = ?, download_progress = ?, download_error = ?,
                 jellyfin_item_id = ?, jellyfin_source_id = ?, jellyfin_source_name = ?,
+                jellyfin_source_fingerprint = ?,
                 jellyfin_canonical_stem = ?, jellyfin_rename_original = ?,
                 jellyfin_original_path = ?,
                 jellyfin_delivery_state = ?,
@@ -542,6 +687,7 @@ class Engine:
                 item.get("jellyfin_item_id"),
                 item.get("jellyfin_source_id"),
                 item.get("jellyfin_source_name"),
+                item.get("jellyfin_source_fingerprint"),
                 item.get("jellyfin_canonical_stem"),
                 1 if item.get("jellyfin_rename_original") else 0,
                 item.get("jellyfin_original_path"),
@@ -710,20 +856,63 @@ class Engine:
         return _fit_mkv_filename(filename, 1)
 
     def _remember_jellyfin_source(
-        self, jellyfin_item_id: str, source_id: str, relpath: str, *, now: float | None = None
+        self,
+        jellyfin_item_id: str,
+        source_id: str,
+        relpath: str,
+        *,
+        now: float | None = None,
+        fingerprint: str | None = None,
     ) -> None:
         self.db.execute(
             "INSERT INTO jellyfin_source_cache"
-            "(jellyfin_item_id, source_id, relpath, updated_at) VALUES (?, ?, ?, ?) "
+            "(jellyfin_item_id, source_id, relpath, updated_at, fingerprint) "
+            "VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(jellyfin_item_id, source_id, relpath) "
-            "DO UPDATE SET updated_at = excluded.updated_at",
+            "DO UPDATE SET updated_at = excluded.updated_at, "
+            "fingerprint = COALESCE(excluded.fingerprint, jellyfin_source_cache.fingerprint)",
             (
                 jellyfin_item_id,
                 source_id,
                 relpath,
                 self.now() if now is None else now,
+                fingerprint,
             ),
         )
+
+    @staticmethod
+    def _fingerprint_size(fingerprint: str | None) -> int | None:
+        if not isinstance(fingerprint, str) or not fingerprint:
+            return None
+        try:
+            data = json.loads(fingerprint)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        size = data.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+            return size
+        return None
+
+    def _cached_jellyfin_source_is_current(
+        self,
+        path: Path,
+        *,
+        fingerprint: str | None,
+        stored_fingerprint: str | None,
+    ) -> bool:
+        if fingerprint is None:
+            return True
+        if stored_fingerprint is not None:
+            return stored_fingerprint == fingerprint
+        remote_size = self._fingerprint_size(fingerprint)
+        if remote_size is not None:
+            try:
+                return path.stat().st_size == remote_size
+            except OSError:
+                return False
+        return True
 
     def _unique_source_filename(
         self,
@@ -762,16 +951,21 @@ class Engine:
         *,
         preferred_name: str | None = None,
         require_name: bool = False,
+        fingerprint: str | None = None,
     ) -> str | None:
-        candidates: list[str] = []
+        candidates: list[tuple[str, str | None]] = []
+        cache_fingerprints: dict[str, str | None] = {}
         for row in self.db.fetchall(
-            "SELECT relpath FROM jellyfin_source_cache WHERE jellyfin_item_id = ? "
-            "AND source_id = ? ORDER BY updated_at DESC, rowid DESC",
+            "SELECT relpath, fingerprint FROM jellyfin_source_cache "
+            "WHERE jellyfin_item_id = ? AND source_id = ? "
+            "ORDER BY updated_at DESC, rowid DESC",
             (jellyfin_item_id, jellyfin_source_id),
         ):
             rel = row["relpath"]
             if isinstance(rel, str):
-                candidates.append(rel)
+                stored = row["fingerprint"] if isinstance(row["fingerprint"], str) else None
+                candidates.append((rel, stored))
+                cache_fingerprints.setdefault(rel, stored)
         for row in self.db.fetchall(
             "SELECT source_relpath FROM items WHERE jellyfin_item_id = ? "
             "AND COALESCE(jellyfin_source_id, jellyfin_item_id) = ? ORDER BY rowid DESC",
@@ -779,7 +973,7 @@ class Engine:
         ):
             rel = row["source_relpath"]
             if isinstance(rel, str):
-                candidates.append(rel)
+                candidates.append((rel, cache_fingerprints.get(rel)))
         for row in self.db.fetchall(
             "SELECT source_relpath FROM preview_sessions WHERE source_jellyfin_id = ? "
             "AND COALESCE(source_jellyfin_source_id, source_jellyfin_id) = ? "
@@ -788,10 +982,10 @@ class Engine:
         ):
             rel = row["source_relpath"]
             if isinstance(rel, str):
-                candidates.append(rel)
+                candidates.append((rel, cache_fingerprints.get(rel)))
         seen: set[str] = set()
         fallback: str | None = None
-        for rel in candidates:
+        for rel, stored_fingerprint in candidates:
             if rel in seen:
                 continue
             seen.add(rel)
@@ -806,6 +1000,12 @@ class Engine:
             if require_name and name != preferred_name:
                 continue
             if path.is_symlink() or not path.is_file():
+                continue
+            if not self._cached_jellyfin_source_is_current(
+                path,
+                fingerprint=fingerprint,
+                stored_fingerprint=stored_fingerprint,
+            ):
                 continue
             if preferred_name and name == preferred_name:
                 return clean
@@ -875,11 +1075,11 @@ class Engine:
     ) -> str:
         if output_name is not None:
             name = validate_mkv_filename(output_name.strip())
-            return f"{pipeline_slug}/outputs/{name}"
+            return f"outputs/{pipeline_slug}/{name}"
         filename = engine_output_filename(
             PurePosixPath(source_relpath).name or "source.mkv", technical_name
         )
-        return f"{pipeline_slug}/outputs/{filename}"
+        return f"outputs/{pipeline_slug}/{filename}"
 
     # ------------------------------------------------------------------ pipelines
 
@@ -1056,6 +1256,7 @@ class Engine:
         jellyfin_item_id: str | None = None,
         jellyfin_source_id: str | None = None,
         jellyfin_source_name: str | None = None,
+        jellyfin_source_fingerprint: str | None = None,
         jellyfin_canonical_stem: str | None = None,
         jellyfin_rename_original: bool = False,
         jellyfin_original_path: str | None = None,
@@ -1094,6 +1295,7 @@ class Engine:
             "jellyfin_item_id": jellyfin_item_id,
             "jellyfin_source_id": jellyfin_source_id,
             "jellyfin_source_name": jellyfin_source_name,
+            "jellyfin_source_fingerprint": jellyfin_source_fingerprint,
             "jellyfin_canonical_stem": jellyfin_canonical_stem,
             "jellyfin_rename_original": jellyfin_rename_original,
             "jellyfin_original_path": jellyfin_original_path,
@@ -1156,6 +1358,7 @@ class Engine:
         jellyfin_item_id: str | None = None
         jellyfin_source_id: str | None = None
         jellyfin_source_name: str | None = None
+        jellyfin_source_fingerprint: str | None = None
         jellyfin_canonical_stem: str | None = None
         jellyfin_delivery_state = "none"
         if kind == "local":
@@ -1197,6 +1400,9 @@ class Engine:
             jellyfin_source_name = self._validated_jellyfin_filename(
                 source.get("filename")
             )
+            raw_fingerprint = source.get("fingerprint")
+            if isinstance(raw_fingerprint, str) and raw_fingerprint.strip():
+                jellyfin_source_fingerprint = raw_fingerprint.strip()
             raw_canonical = source.get("canonical_stem")
             if isinstance(raw_canonical, str) and raw_canonical.strip():
                 jellyfin_canonical_stem = raw_canonical.strip()
@@ -1211,13 +1417,18 @@ class Engine:
                 jellyfin_source_id,
                 preferred_name=stored_name,
                 require_name=source_name is not None,
+                fingerprint=jellyfin_source_fingerprint,
             )
             if cached is not None:
                 source_relpath = cached
                 status = "queued"
                 download_state = "none"
                 self._remember_jellyfin_source(
-                    jellyfin_item_id, jellyfin_source_id, cached, now=now
+                    jellyfin_item_id,
+                    jellyfin_source_id,
+                    cached,
+                    now=now,
+                    fingerprint=jellyfin_source_fingerprint,
                 )
             else:
                 source_relpath = self._unique_jellyfin_filename(stored_name)
@@ -1247,6 +1458,7 @@ class Engine:
             jellyfin_item_id=jellyfin_item_id,
             jellyfin_source_id=jellyfin_source_id,
             jellyfin_source_name=jellyfin_source_name,
+            jellyfin_source_fingerprint=jellyfin_source_fingerprint,
             jellyfin_canonical_stem=jellyfin_canonical_stem,
             jellyfin_rename_original=jellyfin_rename_original,
             jellyfin_delivery_state=jellyfin_delivery_state,
@@ -1319,6 +1531,7 @@ class Engine:
                     "item_id": target_id,
                     "filename": target.get("filename"),
                     "canonical_stem": target.get("canonical_stem"),
+                    "fingerprint": target.get("fingerprint"),
                 }
                 if selected_source is not None:
                     source_item["source_id"] = selected_source.get("source_id")
@@ -1326,6 +1539,7 @@ class Engine:
                     source_item["canonical_stem"] = selected_source.get(
                         "canonical_stem"
                     )
+                    source_item["fingerprint"] = selected_source.get("fingerprint")
                 elif target.get("source_id"):
                     source_item["source_id"] = target["source_id"]
                 created.append(
@@ -1771,6 +1985,9 @@ class Engine:
                 "jellyfin_item_id": original.get("jellyfin_item_id"),
                 "jellyfin_source_id": original.get("jellyfin_source_id"),
                 "jellyfin_source_name": original.get("jellyfin_source_name"),
+                "jellyfin_source_fingerprint": original.get(
+                    "jellyfin_source_fingerprint"
+                ),
                 "jellyfin_canonical_stem": original.get("jellyfin_canonical_stem"),
                 "jellyfin_rename_original": bool(
                     original.get("jellyfin_rename_original")
@@ -1862,6 +2079,7 @@ class Engine:
             "jellyfin_item_id": None,
             "jellyfin_source_id": None,
             "jellyfin_source_name": None,
+            "jellyfin_source_fingerprint": None,
             "jellyfin_canonical_stem": None,
             "jellyfin_rename_original": False,
             "jellyfin_original_path": None,
@@ -1887,6 +2105,7 @@ class Engine:
         source_jellyfin_id: Any = None,
         source_jellyfin_source_id: Any = None,
         source_jellyfin_filename: Any = None,
+        source_jellyfin_fingerprint: Any = None,
         source_name: Any = None,
         timestamp: Any = 0,
         duration: Any = PREVIEW_DEFAULT_DURATION,
@@ -1894,6 +2113,7 @@ class Engine:
     ) -> dict[str, Any]:
         stored_jellyfin_id: str | None = None
         stored_jellyfin_source_id: str | None = None
+        stored_jellyfin_fingerprint: str | None = None
         jellyfin_cache_hit = False
         has_jellyfin = isinstance(source_jellyfin_id, str) and source_jellyfin_id.strip()
         if isinstance(source_url, str) and source_url.strip():
@@ -1930,11 +2150,17 @@ class Engine:
                 stored_name = self._validated_source_name(source_name)
             else:
                 stored_name = self._stored_source_filename(jellyfin_filename)
+            if (
+                isinstance(source_jellyfin_fingerprint, str)
+                and source_jellyfin_fingerprint.strip()
+            ):
+                stored_jellyfin_fingerprint = source_jellyfin_fingerprint.strip()
             cached = self._cached_jellyfin_source(
                 stored_jellyfin_id,
                 stored_jellyfin_source_id,
                 preferred_name=stored_name,
                 require_name=source_name is not None,
+                fingerprint=stored_jellyfin_fingerprint,
             )
             if cached is not None:
                 rel = cached
@@ -1994,18 +2220,21 @@ class Engine:
                     stored_jellyfin_source_id,
                     rel,
                     now=now,
+                    fingerprint=stored_jellyfin_fingerprint,
                 )
             self.db.execute(
                 "INSERT INTO preview_sessions(id, source_relpath, source_url, "
-                "source_jellyfin_id, source_jellyfin_source_id, timestamp, duration, "
+                "source_jellyfin_id, source_jellyfin_source_id, "
+                "source_jellyfin_fingerprint, timestamp, duration, "
                 "clip_relpath, clip_status, clip_error, download_progress, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?)",
                 (
                     session_id,
                     rel,
                     source_url,
                     stored_jellyfin_id,
                     stored_jellyfin_source_id,
+                    stored_jellyfin_fingerprint,
                     ts,
                     dur,
                     clip_rel,
@@ -2858,7 +3087,11 @@ class Engine:
                 and source_id
             ):
                 self._remember_jellyfin_source(
-                    row["source_jellyfin_id"], source_id, dest_rel, now=now
+                    row["source_jellyfin_id"],
+                    source_id,
+                    dest_rel,
+                    now=now,
+                    fingerprint=row["source_jellyfin_fingerprint"],
                 )
             self.db.execute(
                 "UPDATE preview_sessions SET source_relpath = ?, clip_status = 'pending', "
@@ -2923,6 +3156,7 @@ class Engine:
                     source_id,
                     item["source_relpath"],
                     now=now,
+                    fingerprint=item.get("jellyfin_source_fingerprint"),
                 )
             self._remove_tree(f"{WORK_ROOT}/work/downloads/{item_id}", allow_hidden=True)
             item["download_state"] = "completed"

@@ -6,7 +6,9 @@ using System.Text.RegularExpressions;
 using MediaBrowser.Common.Api;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -25,6 +27,17 @@ public sealed class EnhanciaController : ControllerBase
 {
     private const int MaxFilenameBytes = 220;
     private static readonly Regex UploadIdPattern = new("^[A-Za-z0-9_-]{1,80}$", RegexOptions.Compiled);
+    private static readonly HashSet<string> SidecarExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".smi", ".sup", ".srv3",
+        ".ttml", ".dfxp", ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".bmp", ".gif"
+    };
+    private static readonly HashSet<string> ImageSidecarTags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "-poster", "-fanart", "-thumb", "-backdrop", "-landscape", "-logo",
+        "-banner", "-clearart", "-clearlogo", "-disc", "-art", "-box", "-card",
+        "-menu", "-profile"
+    };
     private static readonly object UploadGateLock = new();
     private static readonly Dictionary<string, UploadGate> UploadGates = new(
         OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
@@ -33,6 +46,8 @@ public sealed class EnhanciaController : ControllerBase
     private readonly ILibraryManager _libraryManager;
     private readonly ILibraryMonitor _libraryMonitor;
     private readonly IApplicationPaths _applicationPaths;
+    private readonly IUserDataManager _userDataManager;
+    private readonly IUserManager _userManager;
     private readonly ILogger<EnhanciaController> _logger;
 
     /// <summary>
@@ -41,16 +56,22 @@ public sealed class EnhanciaController : ControllerBase
     /// <param name="libraryManager">Jellyfin library manager.</param>
     /// <param name="libraryMonitor">Jellyfin library monitor.</param>
     /// <param name="applicationPaths">Jellyfin application paths.</param>
+    /// <param name="userDataManager">Jellyfin user data manager.</param>
+    /// <param name="userManager">Jellyfin user manager.</param>
     /// <param name="logger">Logger.</param>
     public EnhanciaController(
         ILibraryManager libraryManager,
         ILibraryMonitor libraryMonitor,
         IApplicationPaths applicationPaths,
+        IUserDataManager userDataManager,
+        IUserManager userManager,
         ILogger<EnhanciaController> logger)
     {
         _libraryManager = libraryManager;
         _libraryMonitor = libraryMonitor;
         _applicationPaths = applicationPaths;
+        _userDataManager = userDataManager;
+        _userManager = userManager;
         _logger = logger;
     }
 
@@ -78,6 +99,21 @@ public sealed class EnhanciaController : ControllerBase
         string Path,
         string? OriginalPath,
         string? RequestedOriginalFilename);
+
+    private sealed record SidecarMove(string Source, string Destination);
+
+    private sealed record PendingUpload(
+        string UploadId,
+        Guid OriginalItemId,
+        string Directory,
+        string SourcePath,
+        string OriginalTarget,
+        string EnhancedTarget,
+        string TempPath,
+        string CleanFilename,
+        string? RequestedOriginalFilename,
+        long Written,
+        IReadOnlyList<SidecarMove> Sidecars);
 
     private sealed record ItemMigration(
         BaseItem NewItem,
@@ -147,6 +183,61 @@ public sealed class EnhanciaController : ControllerBase
             return BadRequest(new { error = "uploadId is required and may only contain letters, digits, '_' and '-'" });
         }
 
+        if (TryReadPendingUpload(uploadId, out var pending))
+        {
+            if (!PendingMatchesRequest(pending, itemId, cleanFilename, originalFilename))
+            {
+                return Conflict(new { error = "uploadId is already in use for another pending upload" });
+            }
+
+            var pendingGate = AcquireUploadGate(pending.Directory);
+            var pendingAcquired = false;
+            try
+            {
+                await pendingGate.Semaphore.WaitAsync(cancellationToken);
+                pendingAcquired = true;
+                if (TryReadPendingUpload(uploadId, out pending))
+                {
+                    if (!PendingMatchesRequest(pending, itemId, cleanFilename, originalFilename))
+                    {
+                        return Conflict(new { error = "uploadId is already in use for another pending upload" });
+                    }
+
+                    try
+                    {
+                        var recovered = await FinishPendingUploadAsync(pending, cancellationToken);
+                        _logger.LogInformation(
+                            "Enhancia recovered interrupted upload {UploadId} at {Path}",
+                            uploadId,
+                            recovered.Path);
+                        return StatusCode(
+                            StatusCodes.Status200OK,
+                            BuildResponse(
+                                recovered.Path,
+                                pending.Directory,
+                                recovered.OriginalPath,
+                                recovered.ItemId ?? pending.OriginalItemId));
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or UploadConflictException)
+                    {
+                        _logger.LogError(ex, "Enhancia could not recover interrupted upload {UploadId}", uploadId);
+                        return StatusCode(
+                            StatusCodes.Status500InternalServerError,
+                            new { error = $"could not recover the interrupted upload: {ex.Message}" });
+                    }
+                }
+            }
+            finally
+            {
+                if (pendingAcquired)
+                {
+                    pendingGate.Semaphore.Release();
+                }
+
+                ReleaseUploadGate(pending.Directory, pendingGate);
+            }
+        }
+
         var item = _libraryManager.GetItemById(itemId);
         string sourcePath;
         string directory;
@@ -207,6 +298,7 @@ public sealed class EnhanciaController : ControllerBase
         {
             await gate.Semaphore.WaitAsync(cancellationToken);
             acquired = true;
+            CleanupStaleTemps(directory, uploadId);
 
             UploadIndex? directoryIndex = null;
             if (item is null)
@@ -340,9 +432,25 @@ public sealed class EnhanciaController : ControllerBase
                         directory,
                         cleanFilename,
                         originalTarget == sourcePath ? null : sourcePath);
+                var sidecarMoves = string.Equals(sourcePath, originalTarget, StringComparison.Ordinal)
+                    ? new List<(string Source, string Destination)>()
+                    : CollectSidecarMoves(directory, sourcePath, originalTarget);
+                WritePendingUpload(new PendingUpload(
+                    uploadId,
+                    itemId,
+                    directory,
+                    sourcePath,
+                    originalTarget,
+                    enhancedTarget,
+                    tempPath,
+                    cleanFilename,
+                    originalFilename,
+                    written,
+                    sidecarMoves.Select(move => new SidecarMove(move.Source, move.Destination)).ToArray()));
 
                 var sourceMoved = false;
                 var enhancedMoved = false;
+                var movedSidecars = new List<(string Original, string Moved)>();
                 BaseItem? createdAlternate = null;
                 BaseItem? parent = null;
                 ItemMigration? migration = null;
@@ -356,10 +464,16 @@ public sealed class EnhanciaController : ControllerBase
                     {
                         System.IO.File.Move(sourcePath, originalTarget, overwrite: false);
                         sourceMoved = true;
+                        foreach (var (sidecarSource, sidecarDestination) in sidecarMoves)
+                        {
+                            System.IO.File.Move(sidecarSource, sidecarDestination, overwrite: false);
+                            movedSidecars.Add((sidecarSource, sidecarDestination));
+                        }
                     }
 
                     System.IO.File.Move(tempPath, enhancedTarget, overwrite: false);
                     enhancedMoved = true;
+                    MaybeInjectCrash("after-moves", uploadId);
 
                     if (!string.Equals(sourcePath, enhancedTarget, StringComparison.Ordinal))
                     {
@@ -388,6 +502,7 @@ public sealed class EnhanciaController : ControllerBase
                         finalOriginalPath,
                         originalFilename,
                         cancellationToken);
+                    MaybeInjectCrash("after-commit", uploadId);
                 }
                 catch
                 {
@@ -398,11 +513,20 @@ public sealed class EnhanciaController : ControllerBase
                         TryMove(enhancedTarget, tempPath);
                     }
 
+                    foreach (var (sidecarOriginal, sidecarMoved) in movedSidecars.AsEnumerable().Reverse())
+                    {
+                        if (System.IO.File.Exists(sidecarMoved) && !System.IO.File.Exists(sidecarOriginal))
+                        {
+                            TryMove(sidecarMoved, sidecarOriginal);
+                        }
+                    }
+
                     if (sourceMoved && System.IO.File.Exists(originalTarget) && !System.IO.File.Exists(sourcePath))
                     {
                         TryMove(originalTarget, sourcePath);
                     }
 
+                    DeletePendingUpload(uploadId);
                     throw;
                 }
 
@@ -411,6 +535,7 @@ public sealed class EnhanciaController : ControllerBase
                     FinalizeMigration(migration, item, parent);
                 }
 
+                DeletePendingUpload(uploadId);
                 _logger.LogInformation(
                     "Enhancia stored {Path} ({Bytes} bytes) and renamed the original to {OriginalPath} for item {ItemId}",
                     finalPath,
@@ -422,6 +547,12 @@ public sealed class EnhanciaController : ControllerBase
                 if (!string.Equals(sourcePath, finalPath, StringComparison.Ordinal))
                 {
                     NotifyLibrary(sourcePath);
+                }
+
+                foreach (var (sidecarSource, sidecarDestination) in sidecarMoves)
+                {
+                    NotifyLibrary(sidecarSource);
+                    NotifyLibrary(sidecarDestination);
                 }
 
                 return StatusCode(
@@ -530,6 +661,19 @@ public sealed class EnhanciaController : ControllerBase
             parent = _libraryManager.GetItemById(item.ParentId);
         }
 
+        if (parent is null && item is Episode episode)
+        {
+            if (episode.SeasonId != Guid.Empty)
+            {
+                parent = _libraryManager.GetItemById(episode.SeasonId);
+            }
+
+            if (parent is null && episode.SeriesId != Guid.Empty)
+            {
+                parent = _libraryManager.GetItemById(episode.SeriesId);
+            }
+        }
+
         if (parent is null)
         {
             parent = _libraryManager.GetCollectionFolders(item).FirstOrDefault();
@@ -558,6 +702,21 @@ public sealed class EnhanciaController : ControllerBase
         newItem.ParentId = item.ParentId;
         newItem.OwnerId = Guid.Empty;
         newItem.DateModified = System.IO.File.GetLastWriteTimeUtc(enhancedPath);
+        if (newItem is Episode newEpisode && item is Episode oldEpisode)
+        {
+            // DeepCopy does not preserve the denormalized TV hierarchy fields; keep the
+            // migrated episode attached to its original series and season.
+            newEpisode.SeriesId = oldEpisode.SeriesId;
+            newEpisode.SeasonId = oldEpisode.SeasonId;
+            newEpisode.SeriesName = oldEpisode.SeriesName;
+            newEpisode.SeasonName = oldEpisode.SeasonName;
+            newEpisode.SeriesPresentationUniqueKey = oldEpisode.SeriesPresentationUniqueKey;
+            if (newEpisode.ParentId == Guid.Empty && oldEpisode.SeasonId != Guid.Empty)
+            {
+                newEpisode.ParentId = oldEpisode.SeasonId;
+            }
+        }
+
         if (newItem is Video newVideo)
         {
             newVideo.PrimaryVersionId = null;
@@ -569,28 +728,39 @@ public sealed class EnhanciaController : ControllerBase
         var oldMetadataPath = item.GetInternalMetadataPath();
         var newMetadataPath = newItem.GetInternalMetadataPath();
         var metadataMoved = false;
-        if (!string.Equals(oldMetadataPath, newMetadataPath, StringComparison.OrdinalIgnoreCase)
-            && Directory.Exists(oldMetadataPath))
+        if (!string.Equals(oldMetadataPath, newMetadataPath, StringComparison.OrdinalIgnoreCase))
         {
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(newMetadataPath)!);
-                if (Directory.Exists(newMetadataPath))
+                if (Directory.Exists(oldMetadataPath))
                 {
-                    Directory.Delete(newMetadataPath, recursive: true);
+                    Directory.CreateDirectory(Path.GetDirectoryName(newMetadataPath)!);
+                    if (Directory.Exists(newMetadataPath))
+                    {
+                        Directory.Delete(newMetadataPath, recursive: true);
+                    }
+
+                    Directory.Move(oldMetadataPath, newMetadataPath);
+                    metadataMoved = true;
+                }
+                else if (Directory.Exists(newMetadataPath))
+                {
+                    // A previous interrupted attempt already moved the metadata; adopt it.
+                    metadataMoved = true;
                 }
 
-                Directory.Move(oldMetadataPath, newMetadataPath);
-                metadataMoved = true;
-                newItem.ImageInfos = newItem.ImageInfos
-                    .Select(image => new ItemImageInfo
-                    {
-                        Path = image.Path?.Replace(oldMetadataPath, newMetadataPath, StringComparison.OrdinalIgnoreCase) ?? string.Empty,
-                        Type = image.Type,
-                        DateModified = image.DateModified,
-                        BlurHash = image.BlurHash
-                    })
-                    .ToArray();
+                if (metadataMoved)
+                {
+                    newItem.ImageInfos = newItem.ImageInfos
+                        .Select(image => new ItemImageInfo
+                        {
+                            Path = image.Path?.Replace(oldMetadataPath, newMetadataPath, StringComparison.OrdinalIgnoreCase) ?? string.Empty,
+                            Type = image.Type,
+                            DateModified = image.DateModified,
+                            BlurHash = image.BlurHash
+                        })
+                        .ToArray();
+                }
             }
             catch (Exception ex)
             {
@@ -637,6 +807,7 @@ public sealed class EnhanciaController : ControllerBase
 
     private void FinalizeMigration(ItemMigration migration, BaseItem oldItem, BaseItem? parent)
     {
+        var userDataSnapshot = CaptureUserData(oldItem);
         try
         {
             var deleteOptions = new DeleteOptions { DeleteFileLocation = false };
@@ -663,11 +834,80 @@ public sealed class EnhanciaController : ControllerBase
             _logger.LogWarning(ex, "Enhancia could not reattach user data for item {ItemId}", migration.NewItemId);
         }
 
+        RestoreUserData(migration.NewItem, userDataSnapshot);
+
         _logger.LogInformation(
             "Enhancia migrated Jellyfin item {OldItemId} to {NewItemId} at {Path}",
             oldItem.Id,
             migration.NewItemId,
             migration.NewItem.Path);
+    }
+
+    private Dictionary<Guid, UserItemData> CaptureUserData(BaseItem item)
+    {
+        var snapshot = new Dictionary<Guid, UserItemData>();
+        try
+        {
+            foreach (var user in _userManager.GetUsers())
+            {
+                var data = _userDataManager.GetUserData(user, item);
+                if (data is null)
+                {
+                    continue;
+                }
+
+                snapshot[user.Id] = new UserItemData
+                {
+                    Key = data.Key,
+                    Rating = data.Rating,
+                    PlaybackPositionTicks = data.PlaybackPositionTicks,
+                    PlayCount = data.PlayCount,
+                    IsFavorite = data.IsFavorite,
+                    LastPlayedDate = data.LastPlayedDate,
+                    Played = data.Played,
+                    AudioStreamIndex = data.AudioStreamIndex,
+                    SubtitleStreamIndex = data.SubtitleStreamIndex,
+                    Likes = data.Likes,
+                };
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Enhancia could not read user data for item {ItemId}", item.Id);
+        }
+
+        return snapshot;
+    }
+
+    private void RestoreUserData(BaseItem newItem, Dictionary<Guid, UserItemData> snapshot)
+    {
+        foreach (var (userId, data) in snapshot)
+        {
+            try
+            {
+                var user = _userManager.GetUserById(userId);
+                if (user is null)
+                {
+                    continue;
+                }
+
+                data.Key = newItem.Id.ToString("N", CultureInfo.InvariantCulture);
+                _userDataManager.SaveUserData(
+                    user,
+                    newItem,
+                    data,
+                    UserDataSaveReason.UpdateUserData,
+                    CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Enhancia could not restore user data for item {ItemId} and user {UserId}",
+                    newItem.Id,
+                    userId);
+            }
+        }
     }
 
     private void RollbackMigration(ItemMigration? migration, BaseItem? parent)
@@ -856,7 +1096,7 @@ public sealed class EnhanciaController : ControllerBase
             }
 
             var markerJson = JsonSerializer.Serialize(markerPayload);
-            await System.IO.File.WriteAllTextAsync(markerTemp, markerJson, cancellationToken);
+            await WriteFileDurablyAsync(markerTemp, markerJson, cancellationToken);
             System.IO.File.Move(markerTemp, markerPath, overwrite: true);
             markerTemp = null;
             markerWritten = true;
@@ -880,7 +1120,7 @@ public sealed class EnhanciaController : ControllerBase
                 ["requestedOriginalFilename"] = requestedOriginalFilename
             };
             var indexJson = JsonSerializer.Serialize(indexPayload);
-            await System.IO.File.WriteAllTextAsync(indexTemp, indexJson, cancellationToken);
+            await WriteFileDurablyAsync(indexTemp, indexJson, cancellationToken);
             System.IO.File.Move(indexTemp, indexPath, overwrite: true);
             indexTemp = null;
         }
@@ -903,6 +1143,616 @@ public sealed class EnhanciaController : ControllerBase
             if (indexTemp is not null)
             {
                 TryDelete(indexTemp);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Recovers durable interrupted uploads and returns the number that remain unresolved.
+    /// </summary>
+    public int RecoverPendingUploads()
+    {
+        var failed = 0;
+        foreach (var uploadId in ListPendingUploadIds())
+        {
+            if (!TryReadPendingUpload(uploadId, out var pending))
+            {
+                failed += 1;
+                continue;
+            }
+
+            var gate = AcquireUploadGate(pending.Directory);
+            var acquired = false;
+            try
+            {
+                gate.Semaphore.Wait();
+                acquired = true;
+                if (!TryReadPendingUpload(uploadId, out pending))
+                {
+                    failed += 1;
+                    continue;
+                }
+
+                var recovered = FinishPendingUploadAsync(pending, CancellationToken.None).GetAwaiter().GetResult();
+                _logger.LogInformation(
+                    "Enhancia recovered interrupted upload {UploadId} at {Path}",
+                    uploadId,
+                    recovered.Path);
+            }
+            catch (Exception ex)
+            {
+                failed += 1;
+                _logger.LogError(ex, "Enhancia could not recover interrupted upload {UploadId}", uploadId);
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    gate.Semaphore.Release();
+                }
+
+                ReleaseUploadGate(pending.Directory, gate);
+            }
+        }
+
+        return failed;
+    }
+
+    private async Task<CompletedUpload> FinishPendingUploadAsync(
+        PendingUpload pending,
+        CancellationToken cancellationToken)
+    {
+        RecoverPendingFiles(pending);
+        var markerPath = Path.Combine(pending.Directory, $".enhancia-upload-{pending.UploadId}.json");
+        var markerValid = TryReadCompletedUpload(
+            markerPath,
+            pending.Directory,
+            pending.RequestedOriginalFilename,
+            out var completed);
+        var oldItem = _libraryManager.GetItemById(pending.OriginalItemId);
+        BaseItem? parent = null;
+        BaseItem? newItem = null;
+        ItemMigration? migration = null;
+        Guid resultItemId = pending.OriginalItemId;
+        var migratedPath = !string.Equals(pending.SourcePath, pending.EnhancedTarget, StringComparison.Ordinal);
+        if (migratedPath)
+        {
+            if (oldItem is not null)
+            {
+                parent = GetParent(oldItem);
+                resultItemId = _libraryManager.GetNewItemId(pending.EnhancedTarget, oldItem.GetType());
+                newItem = _libraryManager.GetItemById(resultItemId);
+                if (newItem is null)
+                {
+                    migration = PrepareMigratedItem(
+                        oldItem,
+                        pending.EnhancedTarget,
+                        pending.OriginalTarget,
+                        parent,
+                        out resultItemId);
+                    newItem = _libraryManager.GetItemById(resultItemId);
+                }
+
+                if (newItem is null)
+                {
+                    throw new IOException("Jellyfin item migration did not produce a new item");
+                }
+
+                if (newItem.Id != oldItem.Id)
+                {
+                    migration ??= new ItemMigration(
+                        newItem,
+                        newItem.Id,
+                        Guid.Empty,
+                        oldItem.GetInternalMetadataPath(),
+                        newItem.GetInternalMetadataPath(),
+                        false);
+                }
+                else
+                {
+                    resultItemId = oldItem.Id;
+                }
+            }
+            else
+            {
+                BaseItem? discovered = _libraryManager.FindByPath(pending.EnhancedTarget, false);
+                if (discovered is not null)
+                {
+                    newItem = discovered;
+                    resultItemId = discovered.Id;
+                    EnsureAlternateVersion(discovered, pending.OriginalTarget, GetParent(discovered));
+                }
+                else if (markerValid && completed.ItemId is Guid markerId && markerId != Guid.Empty)
+                {
+                    resultItemId = markerId;
+                    newItem = _libraryManager.GetItemById(resultItemId);
+                }
+
+                if (newItem is null)
+                {
+                    throw new IOException("Jellyfin item for recovered upload was not found");
+                }
+            }
+        }
+        else if (oldItem is not null)
+        {
+            resultItemId = oldItem.Id;
+            EnsureAlternateVersion(oldItem, pending.OriginalTarget, GetParent(oldItem));
+        }
+        else if (markerValid && completed.ItemId is Guid markerId && markerId != Guid.Empty)
+        {
+            resultItemId = markerId;
+        }
+        else
+        {
+            throw new IOException("Jellyfin item for recovered upload was not found");
+        }
+
+        if (!markerValid)
+        {
+            await CommitUploadAsync(
+                pending.UploadId,
+                pending.Directory,
+                markerPath,
+                pending.OriginalItemId,
+                resultItemId,
+                pending.EnhancedTarget,
+                pending.OriginalTarget,
+                pending.RequestedOriginalFilename,
+                cancellationToken);
+            completed = new CompletedUpload(
+                pending.EnhancedTarget,
+                pending.OriginalTarget,
+                resultItemId);
+        }
+        else
+        {
+            if (completed.ItemId is Guid existingId && existingId != Guid.Empty)
+            {
+                resultItemId = existingId;
+            }
+
+            if (!TryReadUploadIndex(pending.UploadId, out var existingIndex)
+                || existingIndex.ItemId != resultItemId
+                || !IndexMatchesCompleted(existingIndex, completed, pending.Directory))
+            {
+                await CommitUploadAsync(
+                    pending.UploadId,
+                    pending.Directory,
+                    markerPath,
+                    pending.OriginalItemId,
+                    resultItemId,
+                    pending.EnhancedTarget,
+                    pending.OriginalTarget,
+                    pending.RequestedOriginalFilename,
+                    cancellationToken);
+                completed = new CompletedUpload(
+                    pending.EnhancedTarget,
+                    pending.OriginalTarget,
+                    resultItemId);
+            }
+        }
+
+        if (migration is not null && oldItem is not null)
+        {
+            FinalizeMigration(migration, oldItem, parent);
+        }
+
+        DeletePendingUpload(pending.UploadId);
+        NotifyLibrary(pending.EnhancedTarget);
+        if (!PathEquals(pending.OriginalTarget, pending.EnhancedTarget))
+        {
+            NotifyLibrary(pending.OriginalTarget);
+        }
+
+        if (!PathEquals(pending.SourcePath, pending.EnhancedTarget)
+            && !PathEquals(pending.SourcePath, pending.OriginalTarget))
+        {
+            NotifyLibrary(pending.SourcePath);
+        }
+
+        foreach (var sidecar in pending.Sidecars)
+        {
+            NotifyLibrary(sidecar.Source);
+            NotifyLibrary(sidecar.Destination);
+        }
+
+        return new CompletedUpload(
+            pending.EnhancedTarget,
+            pending.OriginalTarget,
+            resultItemId);
+    }
+
+    private static void RecoverPendingFiles(PendingUpload pending)
+    {
+        if (!PathEquals(pending.SourcePath, pending.OriginalTarget))
+        {
+            EnsureFileMoved(pending.SourcePath, pending.OriginalTarget);
+        }
+
+        foreach (var sidecar in pending.Sidecars)
+        {
+            EnsureFileMoved(sidecar.Source, sidecar.Destination);
+        }
+
+        if (System.IO.File.Exists(pending.TempPath) && System.IO.File.Exists(pending.EnhancedTarget))
+        {
+            TryDelete(pending.TempPath);
+        }
+        else if (System.IO.File.Exists(pending.TempPath))
+        {
+            if (Directory.Exists(pending.EnhancedTarget))
+            {
+                throw new IOException("uploaded target path is a directory");
+            }
+
+            System.IO.File.Move(pending.TempPath, pending.EnhancedTarget, overwrite: false);
+        }
+        else if (!System.IO.File.Exists(pending.EnhancedTarget))
+        {
+            throw new IOException("uploaded file and temporary upload are both missing");
+        }
+    }
+
+    private static void EnsureFileMoved(string source, string destination)
+    {
+        var sourceExists = System.IO.File.Exists(source);
+        var destinationExists = System.IO.File.Exists(destination);
+        if (sourceExists && destinationExists)
+        {
+            throw new IOException(
+                $"both source and destination exist while recovering upload: {Path.GetFileName(source)}");
+        }
+
+        if (sourceExists)
+        {
+            if (Directory.Exists(destination))
+            {
+                throw new IOException("upload destination path is a directory");
+            }
+
+            System.IO.File.Move(source, destination, overwrite: false);
+            return;
+        }
+
+        if (!destinationExists)
+        {
+            throw new IOException(
+                $"both source and destination are missing while recovering upload: {Path.GetFileName(source)}");
+        }
+    }
+
+    private static bool PendingMatchesRequest(
+        PendingUpload pending,
+        Guid itemId,
+        string cleanFilename,
+        string? requestedOriginalFilename)
+    {
+        return pending.OriginalItemId == itemId
+            && string.Equals(pending.CleanFilename, cleanFilename, StringComparison.OrdinalIgnoreCase)
+            && RequestedOriginalMatches(pending.RequestedOriginalFilename, requestedOriginalFilename);
+    }
+
+    private void WritePendingUpload(PendingUpload pending)
+    {
+        if (!TryGetPendingPath(pending.UploadId, out var pendingPath))
+        {
+            throw new IOException("Enhancia pending upload path is not usable");
+        }
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["uploadId"] = pending.UploadId,
+            ["originalItemId"] = pending.OriginalItemId.ToString("N", CultureInfo.InvariantCulture),
+            ["directory"] = pending.Directory,
+            ["sourcePath"] = pending.SourcePath,
+            ["originalTarget"] = pending.OriginalTarget,
+            ["enhancedTarget"] = pending.EnhancedTarget,
+            ["tempPath"] = pending.TempPath,
+            ["cleanFilename"] = pending.CleanFilename,
+            ["requestedOriginalFilename"] = pending.RequestedOriginalFilename,
+            ["written"] = pending.Written,
+            ["sidecars"] = pending.Sidecars
+                .Select(sidecar => new Dictionary<string, object?>
+                {
+                    ["source"] = sidecar.Source,
+                    ["destination"] = sidecar.Destination
+                })
+                .ToArray()
+        };
+        Directory.CreateDirectory(Path.GetDirectoryName(pendingPath)!);
+        WriteFileDurably(pendingPath, JsonSerializer.Serialize(payload));
+    }
+
+    private bool TryReadPendingUpload(string uploadId, out PendingUpload pending)
+    {
+        pending = null!;
+        if (!TryGetPendingPath(uploadId, out var pendingPath)
+            || !System.IO.File.Exists(pendingPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(System.IO.File.ReadAllText(pendingPath));
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !TryGetStringProperty(root, "uploadId", out var storedUploadId)
+                || !string.Equals(storedUploadId, uploadId, StringComparison.Ordinal)
+                || !TryGetGuidProperty(root, "originalItemId", out var originalItemId)
+                || !TryGetStringProperty(root, "directory", out var storedDirectory)
+                || !TryGetStringProperty(root, "sourcePath", out var storedSourcePath)
+                || !TryGetStringProperty(root, "originalTarget", out var storedOriginalTarget)
+                || !TryGetStringProperty(root, "enhancedTarget", out var storedEnhancedTarget)
+                || !TryGetStringProperty(root, "tempPath", out var storedTempPath)
+                || !TryGetStringProperty(root, "cleanFilename", out var cleanFilename)
+                || !root.TryGetProperty("written", out var writtenValue)
+                || writtenValue.ValueKind != JsonValueKind.Number
+                || !writtenValue.TryGetInt64(out var written)
+                || written < 0
+                || string.IsNullOrWhiteSpace(storedDirectory)
+                || string.IsNullOrWhiteSpace(cleanFilename)
+                || !Path.IsPathFullyQualified(storedDirectory))
+            {
+                TryDeletePendingUploadPath(pendingPath);
+                return false;
+            }
+
+            var directory = Path.GetFullPath(storedDirectory);
+            if (Path.GetDirectoryName(directory) is null)
+            {
+                TryDeletePendingUploadPath(pendingPath);
+                return false;
+            }
+
+            static bool ValidPath(string value, string directory)
+            {
+                if (!Path.IsPathFullyQualified(value) || !IsPathWithinDirectory(directory, value))
+                {
+                    return false;
+                }
+
+                var full = Path.GetFullPath(value);
+                return PathEquals(Path.GetDirectoryName(full) ?? string.Empty, directory);
+            }
+
+            if (!ValidPath(storedSourcePath, directory)
+                || !ValidPath(storedOriginalTarget, directory)
+                || !ValidPath(storedEnhancedTarget, directory)
+                || !ValidPath(storedTempPath, directory))
+            {
+                TryDeletePendingUploadPath(pendingPath);
+                return false;
+            }
+
+            string? requestedOriginalFilename = null;
+            if (root.TryGetProperty("requestedOriginalFilename", out var requestedValue)
+                && requestedValue.ValueKind != JsonValueKind.Null)
+            {
+                if (requestedValue.ValueKind != JsonValueKind.String)
+                {
+                    TryDeletePendingUploadPath(pendingPath);
+                    return false;
+                }
+
+                requestedOriginalFilename = requestedValue.GetString();
+                if (string.IsNullOrEmpty(requestedOriginalFilename))
+                {
+                    TryDeletePendingUploadPath(pendingPath);
+                    return false;
+                }
+            }
+
+            var sidecars = new List<SidecarMove>();
+            if (root.TryGetProperty("sidecars", out var sidecarsValue)
+                && sidecarsValue.ValueKind != JsonValueKind.Null)
+            {
+                if (sidecarsValue.ValueKind != JsonValueKind.Array)
+                {
+                    TryDeletePendingUploadPath(pendingPath);
+                    return false;
+                }
+
+                foreach (var item in sidecarsValue.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object
+                        || !TryGetStringProperty(item, "source", out var sidecarSource)
+                        || !TryGetStringProperty(item, "destination", out var sidecarDestination)
+                        || !ValidPath(sidecarSource, directory)
+                        || !ValidPath(sidecarDestination, directory))
+                    {
+                        TryDeletePendingUploadPath(pendingPath);
+                        return false;
+                    }
+
+                    sidecars.Add(new SidecarMove(
+                        Path.GetFullPath(sidecarSource),
+                        Path.GetFullPath(sidecarDestination)));
+                }
+            }
+
+            pending = new PendingUpload(
+                uploadId,
+                originalItemId,
+                directory,
+                Path.GetFullPath(storedSourcePath),
+                Path.GetFullPath(storedOriginalTarget),
+                Path.GetFullPath(storedEnhancedTarget),
+                Path.GetFullPath(storedTempPath),
+                cleanFilename,
+                requestedOriginalFilename,
+                written,
+                sidecars);
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    private void DeletePendingUpload(string uploadId)
+    {
+        if (TryGetPendingPath(uploadId, out var pendingPath))
+        {
+            TryDeletePendingUploadPath(pendingPath);
+        }
+    }
+
+    private static void TryDeletePendingUploadPath(string path)
+    {
+        TryDelete(path);
+    }
+
+    private IEnumerable<string> ListPendingUploadIds()
+    {
+        string pendingDirectory;
+        try
+        {
+            pendingDirectory = GetPendingDirectory();
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException)
+        {
+            yield break;
+        }
+
+        if (!Directory.Exists(pendingDirectory))
+        {
+            yield break;
+        }
+
+        string[] files;
+        try
+        {
+            files = Directory.GetFiles(pendingDirectory, "*.json");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            yield break;
+        }
+
+        Array.Sort(files, StringComparer.Ordinal);
+        foreach (var file in files)
+        {
+            var uploadId = Path.GetFileNameWithoutExtension(file);
+            if (UploadIdPattern.IsMatch(uploadId))
+            {
+                yield return uploadId;
+            }
+        }
+    }
+
+    private string GetPendingDirectory()
+    {
+        var dataPath = _applicationPaths.DataPath;
+        if (string.IsNullOrWhiteSpace(dataPath) || !Path.IsPathFullyQualified(dataPath))
+        {
+            throw new IOException("Jellyfin application data path is not available");
+        }
+
+        return Path.Combine(Path.GetFullPath(dataPath), "enhancia", "pending");
+    }
+
+    private bool TryGetPendingPath(string uploadId, out string pendingPath)
+    {
+        pendingPath = string.Empty;
+        try
+        {
+            var pendingDirectory = GetPendingDirectory();
+            var candidate = Path.Combine(pendingDirectory, uploadId + ".json");
+            var fullPendingDirectory = Path.GetFullPath(pendingDirectory);
+            if (!IsPathWithinDirectory(fullPendingDirectory, candidate))
+            {
+                return false;
+            }
+
+            pendingPath = Path.GetFullPath(candidate);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException or PathTooLongException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static void WriteFileDurably(string path, string content)
+    {
+        var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            var bytes = Encoding.UTF8.GetBytes(content);
+            using (var stream = new FileStream(
+                temp,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                4096,
+                FileOptions.WriteThrough))
+            {
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(flushToDisk: true);
+            }
+
+            System.IO.File.Move(temp, path, overwrite: true);
+        }
+        finally
+        {
+            TryDelete(temp);
+        }
+    }
+
+    private static async Task WriteFileDurablyAsync(
+        string path,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            var bytes = Encoding.UTF8.GetBytes(content);
+            await using (var stream = new FileStream(
+                temp,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                4096,
+                FileOptions.Asynchronous | FileOptions.WriteThrough))
+            {
+                await stream.WriteAsync(bytes, cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+                stream.Flush(flushToDisk: true);
+            }
+
+            System.IO.File.Move(temp, path, overwrite: true);
+        }
+        finally
+        {
+            TryDelete(temp);
+        }
+    }
+
+    private static void MaybeInjectCrash(string phase, string uploadId)
+    {
+        var configured = Environment.GetEnvironmentVariable("ENHANCIA_TEST_CRASH");
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            return;
+        }
+
+        foreach (var entry in configured.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var separator = entry.IndexOf(':');
+            if (separator <= 0)
+            {
+                continue;
+            }
+
+            if (string.Equals(entry[..separator], phase, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(entry[(separator + 1)..], uploadId, StringComparison.Ordinal))
+            {
+                System.Diagnostics.Process.GetCurrentProcess().Kill();
+                Thread.Sleep(Timeout.Infinite);
             }
         }
     }
@@ -1154,6 +2004,66 @@ public sealed class EnhanciaController : ControllerBase
 
         value = parsed;
         return true;
+    }
+
+    private static List<(string Source, string Destination)> CollectSidecarMoves(
+        string directory,
+        string sourcePath,
+        string originalTarget)
+    {
+        var sourceName = Path.GetFileName(sourcePath);
+        var sourceStem = Path.GetFileNameWithoutExtension(sourceName);
+        var targetStem = Path.GetFileNameWithoutExtension(Path.GetFileName(originalTarget));
+        var moves = new List<(string Source, string Destination)>();
+        foreach (var candidate in Directory.EnumerateFiles(directory))
+        {
+            var name = Path.GetFileName(candidate);
+            if (string.Equals(name, sourceName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var extension = Path.GetExtension(name);
+            if (!SidecarExtensions.Contains(extension))
+            {
+                continue;
+            }
+
+            string? rest = null;
+            if (name.StartsWith(sourceStem + ".", StringComparison.OrdinalIgnoreCase))
+            {
+                rest = name[sourceStem.Length..];
+            }
+            else
+            {
+                var withoutExtension = Path.GetFileNameWithoutExtension(name);
+                if (withoutExtension.Length > sourceStem.Length + 1
+                    && withoutExtension.StartsWith(sourceStem + "-", StringComparison.OrdinalIgnoreCase)
+                    && ImageSidecarTags.Contains(withoutExtension[sourceStem.Length..]))
+                {
+                    rest = name[sourceStem.Length..];
+                }
+            }
+
+            if (rest is null)
+            {
+                continue;
+            }
+
+            var destinationName = targetStem + rest;
+            var destination = Path.Combine(directory, destinationName);
+            if (PathEquals(candidate, destination)
+                || System.IO.File.Exists(destination)
+                || Directory.Exists(destination))
+            {
+                throw new UploadConflictException(
+                    $"could not move sidecar file {name}: destination already exists");
+            }
+
+            moves.Add((candidate, destination));
+        }
+
+        return moves;
     }
 
     private static string ChooseUniquePath(string directory, string filename, string? avoidPath)
@@ -1442,6 +2352,22 @@ public sealed class EnhanciaController : ControllerBase
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Enhancia could not notify Jellyfin about {Path}", path);
+        }
+    }
+
+    private static void CleanupStaleTemps(string directory, string uploadId)
+    {
+        try
+        {
+            var prefix = $".enhancia-upload-{uploadId}-";
+            foreach (var path in Directory.EnumerateFiles(directory, prefix + "*.tmp"))
+            {
+                TryDelete(path);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best-effort cleanup; a new upload attempt still uses its own unique temp file.
         }
     }
 

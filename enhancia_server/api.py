@@ -233,7 +233,7 @@ def create_app(
     http_client = httpx.AsyncClient(timeout=config.worker_timeout)
     worker_client = WorkerClient(http_client, config.worker_timeout)
     media = MediaTools(config)
-    jellyfin = JellyfinService(engine.get_settings)
+    jellyfin = JellyfinService(engine.get_settings, clock=clock)
     runtime = Runtime(
         engine, worker_client, media, config.tick_interval, jellyfin=jellyfin
     )
@@ -382,6 +382,7 @@ def create_app(
                 "source_id": resolved["source_id"],
                 "filename": resolved["filename"],
                 "canonical_stem": resolved["canonical_stem"],
+                "fingerprint": resolved.get("fingerprint"),
             }
         return await runtime.call(
             engine.add_item,
@@ -475,8 +476,8 @@ def create_app(
     # ------------------------------------------------------------------ jellyfin
 
     @app.get("/api/jellyfin/libraries")
-    async def jellyfin_libraries() -> list[dict[str, Any]]:
-        return await jellyfin.list_libraries()
+    async def jellyfin_libraries(refresh: bool = False) -> list[dict[str, Any]]:
+        return await jellyfin.list_libraries(refresh=refresh)
 
     @app.get("/api/jellyfin/items")
     async def jellyfin_items(
@@ -484,9 +485,20 @@ def create_app(
         search: str = "",
         start: int = 0,
         limit: int = 50,
+        item_type: str = "all",
+        sort: str = "name",
+        with_total: bool = True,
+        refresh: bool = False,
     ) -> dict[str, Any]:
         return await jellyfin.list_items(
-            library_id, search=search, start=start, limit=limit
+            library_id,
+            search=search,
+            start=start,
+            limit=limit,
+            item_type=item_type,
+            sort=sort,
+            with_total=with_total,
+            refresh=refresh,
         )
 
     @app.get("/api/jellyfin/items/{item_id}")
@@ -554,6 +566,7 @@ def create_app(
         source_jellyfin_id = body.source_jellyfin_id
         source_jellyfin_source_id = None
         source_jellyfin_filename = None
+        source_jellyfin_fingerprint = None
         if isinstance(source_jellyfin_id, str) and source_jellyfin_id.strip():
             if body.source_relpath or body.source_url:
                 raise ValueError("provide only one preview source")
@@ -563,6 +576,7 @@ def create_app(
             source_jellyfin_id = resolved["id"]
             source_jellyfin_source_id = resolved["source_id"]
             source_jellyfin_filename = resolved["filename"]
+            source_jellyfin_fingerprint = resolved.get("fingerprint")
         elif body.source_id is not None:
             raise ValueError("source_id is only supported with source_jellyfin_id")
         else:
@@ -574,6 +588,7 @@ def create_app(
             source_jellyfin_id=source_jellyfin_id,
             source_jellyfin_source_id=source_jellyfin_source_id,
             source_jellyfin_filename=source_jellyfin_filename,
+            source_jellyfin_fingerprint=source_jellyfin_fingerprint,
             source_name=body.source_name,
             timestamp=body.timestamp,
             duration=body.duration,

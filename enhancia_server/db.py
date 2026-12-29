@@ -122,6 +122,11 @@ MIGRATIONS: list[list[str]] = [
         )
         """,
     ],
+    [
+        "ALTER TABLE jellyfin_source_cache ADD COLUMN fingerprint TEXT",
+        "ALTER TABLE items ADD COLUMN jellyfin_source_fingerprint TEXT",
+        "ALTER TABLE preview_sessions ADD COLUMN source_jellyfin_fingerprint TEXT",
+    ],
 ]
 
 

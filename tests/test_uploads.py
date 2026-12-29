@@ -36,7 +36,7 @@ async def test_upload_streams_into_library_and_runs_pipeline(env: Harness):
     assert item["label"] == "My Film.mkv"
     assert item["source_url"] is None
     assert item["status"] == "queued"
-    assert item["output_relpath"] == "upload-test/outputs/My Film - Enhanced (Upload Test).mkv"
+    assert item["output_relpath"] == "outputs/upload-test/My Film - Enhanced (Upload Test).mkv"
     assert (env.library / "uploads" / "My Film.mkv").read_bytes() == b"uploaded-mkv-bytes"
 
     running = await env.wait_item(

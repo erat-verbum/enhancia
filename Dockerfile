@@ -11,7 +11,7 @@ FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae78
 
 ARG ENHANCIA_UID=1000
 ARG ENHANCIA_GID=1000
-ARG ENHANCIA_VERSION=0.1.0
+ARG ENHANCIA_VERSION=0.2.0
 ARG VCS_REF=unknown
 
 LABEL org.opencontainers.image.title="enhancia-server" \

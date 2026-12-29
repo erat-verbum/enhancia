@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.2.0 - 2026-12-29
+
+Server/frontend version `0.2.0`; the bundled Jellyfin plugin keeps its independent version
+`1.2.0.0` (this release ships an updated build with the same `/Enhancia/Ping` features).
+
+- **Jellyfin rename delivery recovery:** rename-original deliveries write a durable pending-upload
+  journal before moving files, then finish any interrupted move, migration, marker/index commit and
+  old-item cleanup on Jellyfin startup or the next retry. A crash or power loss between filesystem
+  moves, item migration and marker commit no longer leaves the original item broken or partially
+  migrated.
+- **Jellyfin sidecar and user-data preservation:** rename-original delivery now preserves TV
+  episode series/season associations, moves matching subtitle (including TTML/DFXP/SRV3), NFO and
+  artwork sidecar files with the renamed original, snapshots and restores every user's
+  played/favorite/resume data onto the migrated item, and cleans stale temp files from interrupted
+  upload attempts before retrying.
+- **Jellyfin source freshness:** cached Jellyfin library copies now remember the media source's
+  remote size/ETag fingerprint. When a Jellyfin file is replaced in place under the same item id,
+  new jobs and previews download a fresh collision-safe copy instead of reusing the stale cache;
+  historical jobs and the old cached file are left untouched.
+- Jellyfin library browsing now scales to large libraries: `/Library/VirtualFolders` metadata is
+  cached per server/API key with a refresh bypass, item queries support allowlisted type filters
+  and name/year/recent sorting, later pages can omit total counts, superseded searches are aborted
+  while prior results stay visible, and the picker auto-loads pages into a virtualized row window.
+- Full-run outputs from every pipeline now live under the shared top-level `outputs/` folder at
+  `outputs/<pipeline-slug>/<source-stem> - Enhanced (<technical name>).mkv`. Existing legacy
+  `<pipeline-slug>/outputs/` files are moved into `outputs/<pipeline-slug>/` at startup with
+  stored history and source paths updated (collision-safe).
+
 ## v0.1.0 - 2026-12-28
 
 First public release of enhancia-server (server/frontend version `0.1.0`; the bundled Jellyfin

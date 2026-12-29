@@ -46,30 +46,30 @@ Jellyfin plugin build.
 Published images are hosted on GitHub Container Registry:
 
 ```sh
-docker pull ghcr.io/erat-verbum/enhancia-server:v0.1.0
+docker pull ghcr.io/erat-verbum/enhancia-server:v0.2.0
 
 mkdir -p data/library data/state
 docker run -d --name enhancia-server \
   -p 127.0.0.1:8090:8090 \
   -v "$PWD/data/library:/library" \
   -v "$PWD/data/state:/state" \
-  ghcr.io/erat-verbum/enhancia-server:v0.1.0
+  ghcr.io/erat-verbum/enhancia-server:v0.2.0
 ```
 
 Use `latest` for the newest release, or pin a specific tag for reproducible deployments. The
 Compose example can use the published image instead of building locally:
 
 ```sh
-ENHANCIA_IMAGE=ghcr.io/erat-verbum/enhancia-server:v0.1.0 \
+ENHANCIA_IMAGE=ghcr.io/erat-verbum/enhancia-server:v0.2.0 \
   docker compose up --no-build
 ```
 
 ### Jellyfin plugin
 
-Each release attaches a plugin zip named `enhancia-jellyfin-<plugin-version>.zip` (for `v0.1.0`:
+Each release attaches a plugin zip named `enhancia-jellyfin-<plugin-version>.zip` (for `v0.2.0`:
 `enhancia-jellyfin-1.2.0.0.zip`) and its `.sha256` checksum. The zip contains the `Enhancia/`
 plugin folder; see [Install the plugin on Jellyfin](#1-install-the-plugin-on-jellyfin-124). The
-plugin version `1.2.0.0` is independent of the server release tag `v0.1.0`.
+plugin version `1.2.0.0` is independent of the server release tag `v0.2.0`.
 
 ## Local development
 
@@ -142,7 +142,7 @@ Paths are relative to the library root, which the server sees as `/library` and 
 downloads/<source-slug>.mkv                                  URL downloads (automatic unique names)
 jellyfin/<filename>.mkv                                      Jellyfin source downloads (cached per item/media source, collision-safe names)
 uploads/<filename>.mkv                                       browser uploads (collision-safe names)
-<pipeline-slug>/outputs/<source-stem> - Enhanced (<technical name>).mkv   full-run outputs (never overwritten)
+outputs/<pipeline-slug>/<source-stem> - Enhanced (<technical name>).mkv   full-run outputs (never overwritten)
 previews/<session-id>/<candidate-slug>/<source-stem>.mkv     preview renders
 .enhancia/work/<item-id>/stage-<n>.mkv                       intermediates, deleted when the job finishes
 .enhancia/work/sessions/<session-id>/input.mkv               extracted preview clips
@@ -154,6 +154,8 @@ delivery in progress), rename updates stored job/output/preview references, and 
 symlinks cannot be managed. Existing outputs
 are never overwritten; name collisions get a ` (2)`, ` (3)`… suffix (explicitly chosen output
 names are rejected with `409`). An explicit output filename overrides the default enhanced suffix.
+Existing legacy `<pipeline-slug>/outputs/` files are moved into `outputs/<pipeline-slug>/` on
+startup with stored history and source paths rewritten (collision-safe).
 
 ## Jellyfin integration
 
@@ -164,7 +166,8 @@ that accepts a media upload.
 ### 1. Install the plugin on Jellyfin (12.4)
 
 Install the release zip (`enhancia-jellyfin-1.2.0.0.zip`, containing the `Enhancia/` folder) from
-GitHub Releases:
+GitHub Releases (use the asset attached to server release `v0.2.0` or later for the journal-recovery
+and sidecar fixes):
 
 ```sh
 unzip enhancia-jellyfin-1.2.0.0.zip -d /var/lib/jellyfin/plugins
@@ -230,27 +233,36 @@ with its close button or Escape.
 ### 4. Browse and run
 
 - Pick **Jellyfin** in the **New job** composer (Full run or Preview) or toggle **Jellyfin** in
-  **Media → Library**. Choose a library, search items, and select an MKV. Non-MKV items are shown
-  but disabled.
+  **Media → Library**. Choose a library, search items, filter by type (all/movies/episodes/other
+  videos), sort by name, newest year or recently added, and select an MKV. Large libraries page in
+  automatically as you scroll through a virtualized list, and superseded searches are aborted while
+  prior results remain visible. Jellyfin library metadata is cached briefly per server/API key;
+  **Refresh** bypasses the cache. Non-MKV items are shown but disabled.
 - Source files download via Jellyfin's standard API into `jellyfin/<filename>.mkv` in the shared
   library (collision-safe, with an optional custom source filename override) using the usual
   download progress, pause, resume, cancel and error behavior. Downloads are cached per Jellyfin
-  item and selected media source and reused by later jobs and previews instead of creating a fresh
-  copy every time. Previews download the source before extracting the clip when no cached copy is
-  present.
+  item and selected media source and reused by later jobs and previews when the source file is
+  unchanged. The cache records the media source's Jellyfin size/ETag fingerprint; if the source was
+  replaced in place under the same item id, a new job or preview downloads a fresh collision-safe
+  `jellyfin/` copy while older cached files used by history remain untouched. Previews download the
+  source before extracting the clip when no current cached copy is present.
 - Completing a full run sourced from Jellyfin automatically delivers the output beside the original
   Jellyfin file as `<sanitized original stem> - Enhanced (<sanitized technical name>).mkv`
   (reserved/control characters removed, trimmed, at most 200 UTF-8 bytes; collision suffix ` 2`,
-  ` 3`… before `.mkv`). The enhancia output remains in `<pipeline-slug>/outputs/` for
+  ` 3`… before `.mkv`). The enhancia output remains in `outputs/<pipeline-slug>/` for
   history/comparison.
 - Optional **Rename original**: for a Jellyfin-sourced full run, the composer checkbox renames the
   existing Jellyfin file to `<canonical stem> - Original.mkv` and stores the enhanced version as
   `<canonical stem> - Enhanced (<technical name>).mkv`. The canonical stem is the movie folder name
   when the item is a Movie in its own folder (even if the existing file name was wrong), otherwise
-  the source filename stem. The plugin migrates the Jellyfin item to the enhanced path, preserves
-  metadata/images/provider IDs and user data, registers the original as an alternate version,
-  writes atomically and triggers Jellyfin's library monitor. The response returns the new Jellyfin
-  item id so retries and reruns keep targeting it; previews never rename or deliver.
+  the source filename stem. The plugin moves matching sidecar files (external subtitles, `.nfo`,
+  artwork) with the renamed original, migrates the Jellyfin item to the enhanced path, preserves
+  metadata/images/provider IDs, episode series/season hierarchy and every user's played/favorite/
+  resume data, registers the original as an alternate version, writes atomically and triggers
+  Jellyfin's library monitor. A durable pending-upload journal under Jellyfin's data directory lets
+  the plugin finish interrupted file moves, migration and marker commits after a Jellyfin crash or
+  power loss (on startup or the next retry). The response returns the new Jellyfin item id so
+  retries and reruns keep targeting it; previews never rename or deliver.
 - Delivery progress/status and failures appear in History rows and the inspector; network/5xx
   errors retry automatically with backoff, 4xx errors stop with a readable message, and failed or
   auto-retrying (`pending`) deliveries offer **Retry Jellyfin delivery**. Preview renders are never
@@ -329,8 +341,12 @@ proxies are tagged BT.709 limited range; sources with explicit non-BT.709 metada
 - `POST /api/queues/{queue}/reorder` — reorder queued items.
 - `PUT /api/settings` — settings, schedule, worker URLs and Jellyfin URL/API key (the API key is
   redacted in responses; blank preserves an existing key, `clear_api_key: true` removes it).
-- `GET /api/jellyfin/libraries`, `GET /api/jellyfin/items`, `GET /api/jellyfin/items/{id}`,
-  `POST /api/jellyfin/test` — Jellyfin browser proxy and connection/plugin test.
+- `GET /api/jellyfin/libraries[?refresh=true]`, `GET /api/jellyfin/items` (query parameters:
+  `library_id`, `search`, `start`, `limit` up to 100, `item_type=all|movies|episodes|other`,
+  `sort=name|year|recent`, `with_total=false` to omit later-page total counts, `refresh=true`),
+  `GET /api/jellyfin/items/{id}`, `POST /api/jellyfin/test` — Jellyfin browser proxy and
+  connection/plugin test. The server asks Jellyfin to order results using the requested sort and
+  returns `total: null` when `with_total=false`.
 - `GET /api/jellyfin/queue/{itemId}`, `POST /api/jellyfin/queue/{itemId}` — plugin UI context
   (item eligibility, selectable media sources, pipelines, active/last jobs with `can_pause`,
   `can_resume` and `can_cancel`) and enqueueing a movie/episode (optional `source_id`) or all MKV
@@ -387,11 +403,15 @@ fake workers on port 8091 and uses Chromium (`PLAYWRIGHT_CHROMIUM_PATH` override
 An opt-in integration suite runs against a disposable real Jellyfin 12.4 Docker container with
 generated dummy MKV movies, the built plugin mounted into Jellyfin's plugins directory, a real
 startup wizard/API key/library scan, and then exercises enhancia-server and the plugin end to end
-(settings test, wrong-key auth, browsing, non-MKV rejection, download and range-resume recovery,
-media-version selection and cached source reuse, automatic delivery and version collision,
-wrong-filename original rename with metadata/user-data preservation, real library monitor refresh,
-injected plugin web UI/config/queue proxy, a real browser login/enqueue/status flow against Jellyfin
-and enhancia-server, plugin validation/idempotent retries/concurrency/malformed-marker
+(settings test, wrong-key auth, browsing/filtering/sorting/totals, non-MKV rejection, download and
+range-resume recovery, media-version selection and cached source reuse/replacement behavior,
+automatic delivery and version collision, wrong-filename movie and episode original rename with
+sidecar metadata/subtitles/artwork, multi-user data and episode hierarchy preservation, restart and
+rescan persistence, abrupt mid-rename and mid-commit crash recovery via the durable journal,
+aborted/truncated uploads, tmpfs disk-full ENOSPC, mid-upload restart/temp cleanup, concurrent
+deliveries, real library monitor refresh, injected plugin web
+UI/config/queue proxy, a real browser login/enqueue/status flow against Jellyfin and
+enhancia-server, plugin validation/idempotent retries/concurrency/malformed-marker
 recovery/write-permission errors, and preview download without delivery):
 
 ```sh

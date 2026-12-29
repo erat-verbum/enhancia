@@ -73,8 +73,9 @@ There is no authentication or TLS; the server is intended for a trusted internal
   ` - Enhanced (<technical name>)` within the 200 UTF-8 byte filename limit; both names can change
   without changing existing snapshots or outputs, and new jobs use the updated names.
 - **Editing.** The editor adds, removes and reorders stages and edits their options and names.
-  Each pipeline also has a stable folder slug used in output paths (`<slug>/outputs/`); it is
-  derived once from the technical name and does not change when either name changes.
+  Each pipeline also has a stable folder slug used under the shared top-level `outputs/` folder
+  (`outputs/<slug>/`); it is derived once from the technical name and does not change when either
+  name changes.
 - **Built-in option schemas.** The server knows the documented job options, defaults and
   validation rules for the three initial worker types. Filling a stage renders a form for that
   worker type; invalid or unknown option keys are rejected. Adding another worker type requires
@@ -121,12 +122,13 @@ workers' `/input` and `/output` paths when submitting.
   downloaded, the file behaves like any local source and can be previewed. A preview session may
   also target a URL directly, downloading the source into `downloads/` before clip extraction.
 - **Automatic naming.** Default full-run outputs are written to
-  `<library>/<pipeline-slug>/outputs/<source-stem> - Enhanced (<technical name>).mkv`. The source
+  `<library>/outputs/<pipeline-slug>/<source-stem> - Enhanced (<technical name>).mkv`. The source
   stem is preserved; the technical name is sanitized and trimmed, and the combined filename is at
   most 200 UTF-8 bytes (falling back to `pipeline` when the name has no safe characters).
   Jellyfin-sourced files are downloaded into `<library>/jellyfin/<filename>.mkv` and cached per
-  Jellyfin item/media source: later jobs or previews for the same source reuse the existing library
-  file instead of downloading another collision copy. Their delivered versions live beside the
+  Jellyfin item/media source together with the source's remote size/ETag fingerprint: later jobs or
+  previews reuse the existing library file only while that fingerprint still matches, otherwise
+  they download a fresh collision-safe copy and leave older cached files/history untouched. Their delivered versions live beside the
   original Jellyfin file (outside the enhancia library) and sanitize both the source stem and the
   technical name. Existing files are never overwritten; a numeric suffix is added on collision.
   An explicit saved output name is used as given without the enhanced suffix. Preview renders use a separate top-level scheme described under
@@ -145,19 +147,25 @@ library count and whether the native Enhancia plugin is installed. Jellyfin REST
 standard `Authorization: MediaBrowser Token="..."` header.
 
 - **Browsing.** The unified job composer (Full run and Preview) and Media → Library (Jellyfin
-  source toggle) browse Jellyfin libraries through the server. The browser lists visible libraries,
-  searches video items (movies, episodes, videos, music videos, home videos) with pagination and
-  shows title/series/episode, filename, runtime and size. Only MKV items can be selected; other
-  video items remain visible but disabled with an MKV-only reason, and the server rejects non-MKV
-  item ids. The Library tab's selected Jellyfin library/item is part of the hash route; the
-  composer prefill source and initial Jellyfin library also come from the route.
+  source toggle) browse Jellyfin libraries through the server. The browser lists visible libraries
+  (briefly cached per Jellyfin server/API key, with a refresh bypass), searches video items (movies,
+  episodes, videos, music videos, home videos), filters by item type (all/movies/episodes/other
+  videos), sorts by name, newest year or recently added, and shows title/series/episode, filename,
+  runtime and size. Results load automatically on scroll in a virtualized list so large libraries
+  stay responsive; superseded search requests are aborted and previous results stay visible while a
+  search is pending. Only MKV items can be selected; other video items remain visible but disabled
+  with an MKV-only reason, and the server rejects non-MKV item ids. The Library tab's selected
+  Jellyfin library/item is part of the hash route; the composer prefill source and initial Jellyfin
+  library also come from the route.
 - **Source download.** Choosing a Jellyfin item creates a normal inbound source download through
   Jellyfin's `GET /Items/{itemId}/Download` endpoint into
   `<library>/jellyfin/<source filename>.mkv` (collision-safe; optional source filename override),
   reusing the download progress, pause/resume, cancel and failure semantics of URL downloads.
   A Jellyfin item may expose multiple media sources/versions; jobs and previews reuse an existing
-  library copy for the same Jellyfin item and selected media source, and only download when no
-  matching file is present (or a different explicit source filename override is requested).
+  library copy for the same Jellyfin item and selected media source only when the remote
+  size/ETag fingerprint is unchanged, and download a fresh collision-safe copy when the source was
+  replaced in place, no matching file is present, or a different explicit source filename override
+  is requested. Re-running an existing history job keeps using that job's recorded source copy.
   Downloads run anytime and ignore time windows. Jellyfin download errors fail the job with a
   readable message. Once downloaded the file behaves like a local library source. Previews
   download the source into `jellyfin/` before clip extraction; deleting a session cancels an
@@ -203,17 +211,20 @@ standard `Authorization: MediaBrowser Token="..."` header.
   characters removed, trimmed, at most 200 UTF-8 bytes); the plugin adds ` 2`, ` 3`… before `.mkv`
   on collision, writes atomically, keeps a hidden idempotency marker per upload id, and notifies
   Jellyfin's library monitor so the new version is scanned. The original Jellyfin source file is
-  never modified; the enhancia output remains in `<pipeline-slug>/outputs/` for history and
+  never modified; the enhancia output remains in `outputs/<pipeline-slug>/` for history and
   comparison. Failed, cancelled or preview renders are never delivered.
 - **Optional original rename.** A Jellyfin-sourced full-run job may opt into renaming the original
   Jellyfin file. Delivery sends `originalFilename`; the plugin renames the original to
   `<canonical stem> - Original.mkv`, stores the enhanced output as
-  `<canonical stem> - Enhanced (<technical name>).mkv`, migrates item metadata/images/provider IDs
-  and user data to the new primary item, registers the original as a local alternate version and
-  returns the new `itemId` (persisted by the server). The canonical stem is the movie folder name
-  for Movies in their own folder (even with a wrong existing filename), otherwise the source stem.
-  Rename delivery fails fast with a readable error on plugins that do not advertise
-  `rename-original`.
+  `<canonical stem> - Enhanced (<technical name>).mkv`, moves matching sidecar files (Jellyfin
+  external subtitle formats including TTML/DFXP/SRV3, `.nfo`, and artwork) with the renamed
+  original, migrates item metadata/images/provider IDs, episode series/season hierarchy and all
+  users' played/favorite/resume-position data to the new primary item, registers the original as a
+  local alternate version and returns the new `itemId` (persisted by the server). The plugin
+  journals pending renames under Jellyfin's data directory before moving files and automatically
+  finishes an interrupted rename/migration/commit on startup or retry after a crash or power loss. The canonical stem is the movie folder name for Movies in their own
+  folder (even with a wrong existing filename), otherwise the source stem. Rename delivery fails
+  fast with a readable error on plugins that do not advertise `rename-original`.
 - **Delivery state and retries.** Items expose `scheduled` (waiting for completion), `pending`
   (retrying automatically), `uploading` (progress), `delivered` (final Jellyfin path) and `failed`
   states, shown in history rows and the inspector. Network errors, timeouts and 5xx responses
@@ -416,8 +427,9 @@ REQUIREMENTS.md) plus the additions below. Each worker type is configured by its
   scheduling, indefinite worker offline retries, browser uploads, preview URL sourcing, restart
   reconciliation and cleanup. A fake Jellyfin server covers settings redaction and connection
   tests, library/item browsing, Jellyfin source downloads (pause/resume and failures), preview
-  source download/failure/cancellation, media-version selection and cached source reuse across
-  jobs and previews, Jellyfin queue context/enqueueing (movies, episodes, series/season episode
+  source download/failure/cancellation, media-version selection and cached source reuse plus
+  fingerprint invalidation after in-place source replacement across jobs and previews, Jellyfin
+  queue context/enqueueing (movies, episodes, series/season episode
   expansion, non-MKV rejection and duplicate-active protection, progress/ETA and pause/resume
   capabilities), automatic delivery naming/collisions, optional original rename with canonical
   movie-folder naming, idempotent retry after transient and lost-response failures, permanent
@@ -430,13 +442,14 @@ REQUIREMENTS.md) plus the additions below. Each worker type is configured by its
 - **Optional live Jellyfin tests.** An opt-in suite runs against a disposable real Jellyfin 12.4
   Docker server with generated dummy MKV/MP4 items and the built plugin: it verifies Jellyfin REST
   browsing/download (including partial-file range resume/reset), media-version selection and cached
-  source reuse, non-MKV item rejection, wrong-key auth handling, settings connection/plugin
-  detection, automatic delivery and collision versions, original rename preserving metadata/user
-  data on wrong file names, Jellyfin library-monitor visibility, injected plugin UI/config and
-  queue proxy (including pause/resume), a real browser login/enqueue/status flow against Jellyfin
-  and enhancia-server, plugin filename/item validation, idempotent retries,
-  concurrent same-upload requests, malformed-marker recovery, write-permission errors and preview
-  download without delivery. It is skipped in normal runs and does not require a GPU.
+  source reuse/refresh after replacement, non-MKV item rejection, wrong-key auth handling, settings
+  connection/plugin detection, automatic delivery and collision versions, original rename
+  preserving metadata/user data/sidecars/episode hierarchy on wrong file names, crash recovery
+  between filesystem moves and item migration or marker commit via the pending journal, Jellyfin
+  library-monitor visibility, injected plugin UI/config and queue proxy (including pause/resume), a
+  real browser login/enqueue/status flow against Jellyfin and enhancia-server, plugin filename/item
+  validation, idempotent retries, concurrent same-upload requests, malformed-marker recovery,
+  write-permission errors and preview download without delivery. It is skipped in normal runs and does not require a GPU.
 - **GPU integration tests.** Run manually before release against the three worker containers on
   a GPU host: a multi-stage pipeline, preempting a running upscaler with a priority job and a
   preview render, suspension at a chunk boundary and resume, schedule pause/resume, URL download

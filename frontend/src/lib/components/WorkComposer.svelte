@@ -106,13 +106,13 @@
     : '';
   $: predictedOutput = selectedPipeline
     ? outputName.trim()
-      ? `${selectedPipeline.slug}/outputs/${outputName.trim()}`
+      ? `outputs/${selectedPipeline.slug}/${outputName.trim()}`
       : sourceStem
-        ? `${selectedPipeline.slug}/outputs/${sourceStem}${enhancedSuffix}`
+        ? `outputs/${selectedPipeline.slug}/${sourceStem}${enhancedSuffix}`
         : sourceMode === 'url'
-          ? `${selectedPipeline.slug}/outputs/<name from URL>${enhancedSuffix}`
+          ? `outputs/${selectedPipeline.slug}/<name from URL>${enhancedSuffix}`
           : sourceMode === 'jellyfin'
-            ? `${selectedPipeline.slug}/outputs/<Jellyfin filename>${enhancedSuffix}`
+            ? `outputs/${selectedPipeline.slug}/<Jellyfin filename>${enhancedSuffix}`
             : null
     : null;
   $: jellyfinStemPreview = selectedJellyfin
@@ -781,7 +781,7 @@
           {#if selectedPipeline}
             <span class="option-help">
               {selectedPipeline.stages.map((stage) => stage.worker).join(' → ')} · output folder
-              <code>{selectedPipeline.slug}/outputs/</code> · suffix
+              <code>outputs/{selectedPipeline.slug}/</code> · suffix
               <code> - Enhanced ({selectedPipeline.technical_name}).mkv</code>
             </span>
           {/if}

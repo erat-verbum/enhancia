@@ -11,7 +11,7 @@ Implementation stack for `REQUIREMENTS.md`, chosen for simplicity, clarity and r
 | Persistence | `sqlite3` standard library in WAL mode; hand-written SQL and a small migration runner |
 | Scheduler | One `asyncio` scheduler loop owns all queue, preemption, schedule and retry state |
 | Worker client | `httpx.AsyncClient` with its own backoff retry loop |
-| Jellyfin client | `httpx.AsyncClient` against the standard Jellyfin REST API (`/Library/VirtualFolders`, `/Items`, `/Items/{id}/Download`, `/System/Info`, `/Enhancia/*`), plus queue target/status endpoints for the plugin UI |
+| Jellyfin client | `httpx.AsyncClient` against the standard Jellyfin REST API (`/Library/VirtualFolders`, `/Items`, `/Items/{id}/Download`, `/System/Info`, `/Enhancia/*`); `/Library/VirtualFolders` is cached per server/API key for 60 s (refresh bypass); item browsing supports bounded type filters, allowlisted sorts and optional total-count suppression; media-source size/ETag fingerprints invalidate cached source copies; plus queue target/status endpoints for the plugin UI |
 | Jellyfin integration | Native C#/.NET 10 Jellyfin 12.4 plugin in `jellyfin-plugin/` (version 1.2.0.0, `targetAbi` 12.4.0.0, built against `Jellyfin.Controller`/`Jellyfin.Model` 12.4.0) with optional original rename, metadata migration and an injected item-page queue panel |
 | Media tools | `ffmpeg`/`ffprobe` from the digest-pinned Debian bookworm base image and the pinned `yt-dlp` Python package from `requirements.txt` (installed as a console script), invoked as subprocesses |
 | Live updates | Server-Sent Events from server to browser; ordinary JSON requests for actions |
@@ -37,7 +37,8 @@ Implementation stack for `REQUIREMENTS.md`, chosen for simplicity, clarity and r
   unified job composer, inspector drawer and shared Compare viewer.
 - No UI component library or external state library; use Svelte reactivity and small typed API/DTO modules.
 - `JellyfinPicker.svelte` is shared by the job composer and Media → Library Jellyfin source mode; it
-  provides library selection, paged item search and MKV-only item selection. History/inspector show
+  provides library selection, type filters, sorting, debounced abortable search, auto-loading
+  pagination on scroll, a fixed-row virtualized list and MKV-only item selection. History/inspector show
   Jellyfin delivery status and a retry action for failed or pending deliveries. The native Jellyfin
   plugin injects its own embedded client script into Jellyfin Web's index response through
   middleware (no disk edits; skipped while the configured enhancia-server URL is blank), and
@@ -85,8 +86,14 @@ Implementation stack for `REQUIREMENTS.md`, chosen for simplicity, clarity and r
   reconciliation, download lifecycle, preview upload/URL/Jellyfin sources, source preview proxies
   and output naming.
 - Use a threaded fake Jellyfin HTTP server (`tests/fake_jellyfin.py`) implementing auth, library/item
-  listing, range-capable downloads, queue target/status support and the plugin upload contract
-  (idempotency markers, collision suffixes, filename/item validation, simulated failures). Build the
+  listing (type filters, sort fields/order, pagination and optional total counts), range-capable
+  downloads, queue target/status support and the plugin upload contract
+  (idempotency markers, collision suffixes, filename/item validation, simulated failures); the
+  live suite additionally exercises aborted/truncated uploads, tmpfs ENOSPC, mid-upload restart and
+  temp cleanup, abrupt process crashes between rename file moves and migration/marker commit with
+  startup journal recovery, sidecar/NFO/subtitle and multi-user/image migration, episode rename
+  hierarchy, restart/rescan persistence, live browser filters/sorts/totals and source-cache
+  replacement. Build the
   native plugin manually with `jellyfin-plugin/build.sh` (`dotnet publish` against the 12.4.0
   NuGet packages). Automated default tests exercise the server against the fake Jellyfin server; an
   opt-in `ENHANCIA_JELLYFIN_E2E=1` suite starts a disposable Dockerized real Jellyfin 12.4 server

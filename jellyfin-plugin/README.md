@@ -121,13 +121,18 @@ because it loads as a static page asset.
     library monitor. This is backward compatible with version 1.0.
   - With `originalFilename`, the existing item file is renamed to `originalFilename` (collision
     safe) and the uploaded result is stored at `filename` (also collision safe;
-    `filename != originalFilename` is required). When the enhanced filename is the same as the
-    existing item filename, the upload replaces that path after the original is moved. When the
-    path changes, the plugin migrates the Jellyfin item to the new primary path: it copies
-    metadata/images/provider IDs, reattaches user data, registers the original file as a local
-    alternate version and returns the new `itemId`. The server stores this id for retries and
-    reruns. This is what lets movies in their own folder use the canonical `<Movie (YYYY)>` base
-    even when the original file name was wrong.
+    `filename != originalFilename` is required). Matching sidecar files (external subtitle
+    formats, `.nfo` and Jellyfin sidecar artwork) move with the renamed original so subtitle and
+    metadata associations survive (supported subtitle formats include SRT/ASS/SSA/VTT/SUB/IDX/
+    SMI/SUP/SRV3/TTML/DFXP; supported artwork includes Jellyfin image sidecar naming and tags).
+    When the enhanced filename is the same as the existing item filename, the upload replaces that
+    path after the original is moved. When the path changes,
+    the plugin migrates the Jellyfin item to the new primary path: it copies metadata/images/
+    provider IDs, preserves TV episode series/season hierarchy, snapshots and restores every
+    user's played/favorite/resume-position data onto the migrated item, registers the original
+    file as a local alternate version and returns the new `itemId`. The server stores this id for
+    retries and reruns. This is what lets movies in their own folder use the canonical
+    `<Movie (YYYY)>` base even when the original file name was wrong.
   - `uploadId` makes retries idempotent via a hidden `.enhancia-upload-<uploadId>.json` marker
     beside the files (storing both primary and original paths for rename deliveries and the
     resulting `itemId`) plus a durable plugin-level index under Jellyfin's application data
@@ -135,12 +140,18 @@ because it loads as a static page asset.
     item ids, recorded item directory and resulting paths; marker/index paths must stay inside the
     recorded item directory. A retry with the original `itemId` and `uploadId` therefore still
     returns `200` with the migrated `itemId` after original-file rename deleted the old item.
-    Requests in the same folder are serialized; malformed markers/index entries are ignored and
-    replaced. Empty uploads are rejected. `itemId` is the Jellyfin item GUID; the item must be a
+    Requests in the same folder are serialized; stale temporary files from an interrupted attempt
+    with the same `uploadId` are cleaned before retrying; malformed markers/index entries are
+    ignored and replaced. Empty uploads are rejected. `itemId` is the Jellyfin item GUID; the item must be a
     video with an existing `.mkv` file path (unless an idempotent replay is being resolved).
   - Rename deliveries create the migrated Jellyfin item before durably committing the marker and
     index, and only delete the old item after both are committed; failures roll back files,
     metadata and the new item so the original item is never lost while waiting for a rescan.
+    Before moving files, a durable pending journal is written under Jellyfin's application data
+    (`<DataPath>/enhancia/pending/<uploadId>.json`). After a Jellyfin crash or power loss, the
+    plugin finishes the interrupted file moves, item migration, marker/index commit and old-item
+    cleanup on startup and on the next retry of the same `uploadId`, so the original item is not
+    left renamed without its migrated replacement.
   - Successful responses return `{path, filename, directory, itemId}` and, for rename deliveries,
     also `{originalPath, originalFilename, renamed: true}`. Replayed idempotent uploads return
     `200`; new uploads return `201`.

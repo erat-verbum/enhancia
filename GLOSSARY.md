@@ -33,7 +33,7 @@ see.
   later; existing snapshots and outputs keep their names.
 - **Display name** — Optional human-facing label shown in pickers, lists and snapshots; falls back
   to the technical name.
-- **Folder** — The pipeline's stable, URL/path-safe slug used for `<slug>/outputs/`; it does not
+- **Folder** — The pipeline's stable, URL/path-safe slug used for `outputs/<slug>/`; it does not
   change when either name changes.
 - **Pipeline snapshot** — The frozen pipeline names, folder and stages captured by a job when it is
   added or edited. Reruns and history keep their snapshot.

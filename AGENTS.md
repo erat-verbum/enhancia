@@ -69,7 +69,7 @@ how the repository is organised and how to change it safely.
 - **Shared library layout.** Server sees `/library`; workers see the same directory as `/input`
   (ro) and `/output` (rw). Server translates library-relative paths to `/input/...` and
   `/output/...`. User-visible files: `downloads/`, `jellyfin/`, `uploads/`,
-  `<pipeline-slug>/outputs/`, `previews/<session-id>/<candidate-slug>/`; hidden work:
+  `outputs/<pipeline-slug>/`, `previews/<session-id>/<candidate-slug>/`; hidden work:
   `.enhancia/work/<item-id>/`,
   `.enhancia/work/sessions/<session-id>/`, `.enhancia/work/uploads/` (transient staging).
   User-supplied paths must go through `paths.py` safety checks; hidden paths are not directly
@@ -77,10 +77,14 @@ how the repository is organised and how to change it safely.
 - **Jellyfin integration.** Jellyfin URL and API key are stored in server settings only; redact
   the key from `/api/state` and settings responses, preserve it on blank saves and clear it only
   explicitly. Browsing/libraries/items/test endpoints are read-only `JellyfinService` calls through
-  `api.py`. Jellyfin source downloads are runtime actions into `jellyfin/<filename>.mkv` using the
+  `api.py`. Browsing caches `/Library/VirtualFolders` briefly per server/API key (refresh bypass),
+  supports allowlisted `item_type`/`sort` filters and optional later-page total suppression, and the
+  picker uses debounced abortable search, auto-loading pagination and a virtualized row window.
+  Jellyfin source downloads are runtime actions into `jellyfin/<filename>.mkv` using the
   normal download lifecycle (pause/resume/cancel/collision-safe naming, optional validated
-  `source_name` override) and are cached per Jellyfin item/media-source id so later jobs/previews
-  reuse the existing library file; preview sessions may select a Jellyfin media source, reuse that
+  `source_name` override) and are cached per Jellyfin item/media-source id along with the source's
+  size/ETag fingerprint so later jobs/previews reuse the existing library file only while the
+  remote source still matches; preview sessions may select a Jellyfin media source, reuse that
   cache, or download through the preview download path before clip extraction. Every
   completed full-run job sourced from Jellyfin automatically delivers its output beside the
   original Jellyfin file through the native plugin endpoint (`POST /Enhancia/Upload/{itemId}`) using
@@ -89,8 +93,11 @@ how the repository is organised and how to change it safely.
   opt into `jellyfin_rename_original`, which sends `originalFilename` (canonical movie-folder base
   for Movies in their own folder, otherwise the source stem) so the plugin renames the existing
   file to `<canonical stem> - Original.mkv`, stores the enhanced version as
-  `<canonical stem> - Enhanced (<technical name>).mkv`, migrates item metadata/images/user data to
-  the new primary item and returns its new `itemId` (server persists it). `GET /Enhancia/Ping`
+  `<canonical stem> - Enhanced (<technical name>).mkv`, moves matching subtitle/NFO/artwork
+  sidecars with the original, migrates item metadata/images, episode series/season hierarchy and
+  every user's played/favorite/resume data to the new primary item and returns its new `itemId`
+  (server persists it). The plugin journals pending renames under Jellyfin's data directory and
+  finishes interrupted file moves, migration and marker commits on plugin startup or retry. `GET /Enhancia/Ping`
   advertises `rename-original`; old plugins fail fast with a readable error. Persist delivery state
   on items (`scheduled`/`pending`/`uploading`/`delivered`/`failed`), retry network/5xx errors with
   backoff without affecting render status, fail 4xx errors visibly with a manual retry action,
@@ -98,12 +105,14 @@ how the repository is organised and how to change it safely.
   `pending` or `uploading`), reset in-flight deliveries to pending on restart, and keep preview
   renders out of delivery/rename. The plugin
   validates that the item is a video with an existing MKV file, serializes same-folder requests,
-  self-heals malformed markers, writes atomically, and makes retried uploads return the existing
+  self-heals malformed markers, cleans stale same-upload temp files on retry, writes atomically,
+  recovers pending rename journals on startup/retry, and makes retried uploads return the existing
   version path(s) from its hidden idempotency marker. The native plugin lives in `jellyfin-plugin/`
   (C#/.NET 10, version 1.2.0.0, for Jellyfin 12.4, `targetAbi` 12.4.0.0, packages
   `Jellyfin.Controller`/`Jellyfin.Model` 12.4.0); keep its README/build docs in sync when changing
   the upload or queue-proxy contract. Plugin versions are independent of server release tags.
-  Never write anywhere except the existing Jellyfin item's folder. The plugin also injects its
+  Never write media anywhere except the existing Jellyfin item's folder (durable upload index and
+  pending-recovery journals live under Jellyfin's application data directory). The plugin also injects its
   embedded client script into Jellyfin Web's index response through middleware (never editing web
   files), serves it at `/Enhancia/Web/enhancia.js`, and proxies authenticated-user
   `/Enhancia/Queue/{itemId}` GET/POST and
@@ -159,11 +168,12 @@ how the repository is organised and how to change it safely.
 
 
 - **Pipeline names and output naming.** Pipelines have a required, case-insensitively unique
-  `technical_name`, optional `display_name`, and a stable path `slug`. Default full-run output
-  filenames are `<source-stem> - Enhanced (<technical name>).mkv`; explicit `output_name`
-  overrides are used verbatim. Legacy snapshots (old `name`/`slug`) normalize to
-  `display_name`/`technical_name` on read. Jellyfin delivery uses the same enhanced suffix when
-  rename is off.
+  `technical_name`, optional `display_name`, and a stable path `slug`. Default full-run outputs
+  for every pipeline go under `<library>/outputs/<pipeline-slug>/<source-stem> - Enhanced
+  (<technical name>).mkv`; explicit `output_name` overrides are used verbatim. Legacy snapshots
+  (old `name`/`slug`) normalize to `display_name`/`technical_name` on read. Startup moves legacy
+  `<pipeline-slug>/outputs/` files into `outputs/<pipeline-slug>/` and rewrites item/preview
+  paths. Jellyfin delivery uses the same enhanced suffix when rename is off.
 - **Jellyfin original rename.** A Jellyfin-sourced full-run job may set
   `jellyfin_rename_original`; delivery sends `originalFilename` to the plugin, which renames the
   existing file to `<canonical stem> - Original.mkv`, stores the enhanced version as
@@ -262,7 +272,7 @@ ENHANCIA_JELLYFIN_E2E=1 .venv/bin/pytest tests/test_jellyfin_live.py
 # Container
 docker build -t enhancia-server:local .
 docker compose config
-ENHANCIA_IMAGE=ghcr.io/erat-verbum/enhancia-server:v0.1.0 docker compose config
+ENHANCIA_IMAGE=ghcr.io/erat-verbum/enhancia-server:v0.2.0 docker compose config
 ```
 
 CI runs the backend, frontend (unit/check/build/Playwright) and plugin-build jobs in
@@ -286,8 +296,9 @@ CI runs the backend, frontend (unit/check/build/Playwright) and plugin-build job
   `jellyfin-plugin/dist/Enhancia`, generates dummy MKV/MP4 items, completes the startup wizard and
   exercises the real Jellyfin API/plugin end to end (including range-resumed downloads, injected
   web UI/config/queue/pause/resume/cancel proxy, a real browser login/enqueue/cancel flow via
-  `tests/jellyfin_live_browser.mjs` when Node/frontend dependencies/Chromium exist, and
-  non-MKV/write-permission errors and preview non-delivery).
+  `tests/jellyfin_live_browser.mjs` when Node/frontend dependencies/Chromium exist, non-MKV/
+  write-permission errors, preview non-delivery, crash/journal rename recovery and fingerprint-based
+  source-cache refresh).
 - Key harness behavior: `tests/conftest.py` (`Harness`) starts three fake workers and sets worker
   URLs + zero inter-stage delay in settings; workers complete/suspend/fail only when the test explicitly
   calls the fake worker control methods, so assertions are deterministic. The fake workers validate

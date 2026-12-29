@@ -3,7 +3,9 @@ import type {
   CandidateInput,
   JellyfinItem,
   JellyfinItemPage,
+  JellyfinItemType,
   JellyfinLibrary,
+  JellyfinSort,
   JellyfinTestResult,
   LibraryListing,
   Pipeline,
@@ -144,15 +146,43 @@ export const api = {
 
   saveSettings: (settings: Settings) => request<Settings>('/api/settings', json('PUT', settings)),
 
-  jellyfinLibraries: () => request<JellyfinLibrary[]>('/api/jellyfin/libraries'),
-  jellyfinItems: (libraryId: string, search = '', start = 0, limit = 50) => {
+  jellyfinLibraries: (options: { refresh?: boolean; signal?: AbortSignal } = {}) => {
+    const params = new URLSearchParams();
+    if (options.refresh) params.set('refresh', 'true');
+    const query = params.toString();
+    return request<JellyfinLibrary[]>(
+      `/api/jellyfin/libraries${query ? `?${query}` : ''}`,
+      { signal: options.signal },
+    );
+  },
+  jellyfinItems: (
+    libraryId: string,
+    options: {
+      search?: string;
+      start?: number;
+      limit?: number;
+      itemType?: JellyfinItemType;
+      sort?: JellyfinSort;
+      withTotal?: boolean;
+      signal?: AbortSignal;
+    } = {},
+  ) => {
     const params = new URLSearchParams({
       library_id: libraryId,
-      search,
-      start: String(start),
-      limit: String(limit),
+      search: options.search ?? '',
+      start: String(options.start ?? 0),
+      limit: String(options.limit ?? 50),
     });
-    return request<JellyfinItemPage>(`/api/jellyfin/items?${params.toString()}`);
+    if (options.itemType && options.itemType !== 'all') {
+      params.set('item_type', options.itemType);
+    }
+    if (options.sort && options.sort !== 'name') {
+      params.set('sort', options.sort);
+    }
+    if (options.withTotal === false) params.set('with_total', 'false');
+    return request<JellyfinItemPage>(`/api/jellyfin/items?${params.toString()}`, {
+      signal: options.signal,
+    });
   },
   jellyfinItem: (itemId: string) =>
     request<JellyfinItem>(`/api/jellyfin/items/${encodeURIComponent(itemId)}`),

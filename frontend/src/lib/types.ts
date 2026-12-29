@@ -177,9 +177,12 @@ export interface JellyfinItem {
   size: number | null;
 }
 
+export type JellyfinItemType = 'all' | 'movies' | 'episodes' | 'other';
+export type JellyfinSort = 'name' | 'year' | 'recent';
+
 export interface JellyfinItemPage {
   items: JellyfinItem[];
-  total: number;
+  total: number | null;
   start: number;
   limit: number;
 }

@@ -18,7 +18,7 @@ cp "$PWD/../branding/enhancia-plugin-banner.png" "$OUT/enhancia-banner.png"
 cat > "$OUT/meta.json" <<'JSON'
 {
   "category": "General",
-  "changelog": "Adds Jellyfin item-page action icon with queue, pause/resume and cancel controls and live processing status, optional original-file rename with durable idempotent retries, and URL validation that mirrors the queue proxy.",
+  "changelog": "Adds Jellyfin item-page action icon with queue, pause/resume and cancel controls and live processing status, crash-safe optional original-file rename with durable journal/idempotent retries and sidecar/user-data preservation, and URL validation that mirrors the queue proxy.",
   "description": "Delivers rendered media versions and lets you queue, pause, resume or cancel Jellyfin items for Enhancia processing.",
   "guid": "7c4f3e0a-2b8d-4d6c-9c69-1e8a5d2f6b41",
   "imagePath": "enhancia-banner.png",

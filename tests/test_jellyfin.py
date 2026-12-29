@@ -6,6 +6,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -45,6 +46,23 @@ async def wait_thread_event(event: threading.Event, timeout: float = 4.0) -> boo
             return True
         await asyncio.sleep(0.01)
     return False
+
+
+def virtual_folder_request_count(fake: FakeJellyfin) -> int:
+    return sum(
+        1
+        for method, path in fake.requests
+        if method == "GET" and path.split("?", 1)[0] == "/Library/VirtualFolders"
+    )
+
+
+def last_items_request_params(fake: FakeJellyfin) -> dict[str, list[str]]:
+    path = next(
+        path
+        for method, path in reversed(fake.requests)
+        if method == "GET" and path.startswith("/Items?")
+    )
+    return parse_qs(urlsplit(path).query)
 
 
 def test_jellyfin_delivery_filename_sanitizes_and_limits() -> None:
@@ -300,6 +318,178 @@ async def test_jellyfin_settings_redaction_connection_and_browsing(env: Harness)
         no_key = await env.client.post("/api/jellyfin/test")
         assert no_key.status_code == 422
         assert "API key" in no_key.json()["detail"]
+    finally:
+        fake.stop()
+
+
+async def test_jellyfin_browsing_large_library_filters_sorts_caches_and_pages(
+    env: Harness,
+) -> None:
+    fake = FakeJellyfin(env.root / "jellyfin-large")
+    lib_id = "33333333333333333333333333333333"
+    try:
+        fake.add_library(lib_id, "Mixed")
+        for index in range(1200):
+            if index % 6 == 0:
+                item_type = "Episode"
+                extra = {
+                    "SeriesName": "Bulk Show",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": index // 6 + 1,
+                }
+            elif index % 6 == 1:
+                item_type = "Video"
+                extra = {}
+            else:
+                item_type = "Movie"
+                extra = {"ProductionYear": 2000 + index % 25}
+            fake.add_item(
+                f"{index + 1000:032x}",
+                fake.media_root / f"Mixed {index:04d}.mkv",
+                name=f"Mixed {index:04d}",
+                library_id=lib_id,
+                item_type=item_type,
+                DateCreated=(
+                    f"2024-{1 + index % 12:02d}-{1 + index % 28:02d}T00:00:00Z"
+                ),
+                **extra,
+            )
+        await configure_jellyfin(env, fake)
+
+        libraries = await env.client.get("/api/jellyfin/libraries")
+        assert libraries.status_code == 200, libraries.text
+        assert [entry["name"] for entry in libraries.json()] == ["Mixed"]
+        assert virtual_folder_request_count(fake) == 1
+
+        first = await env.client.get(
+            "/api/jellyfin/items", params={"library_id": lib_id, "limit": 50}
+        )
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert first_body["total"] == 1200
+        assert len(first_body["items"]) == 50
+        assert [entry["name"] for entry in first_body["items"][:3]] == [
+            "Mixed 0000",
+            "Mixed 0001",
+            "Mixed 0002",
+        ]
+        assert virtual_folder_request_count(fake) == 1
+
+        second = await env.client.get(
+            "/api/jellyfin/items",
+            params={
+                "library_id": lib_id,
+                "start": 50,
+                "limit": 50,
+                "with_total": "false",
+            },
+        )
+        assert second.status_code == 200, second.text
+        second_body = second.json()
+        assert second_body["total"] is None
+        assert second_body["items"][0]["name"] == "Mixed 0050"
+        assert len(second_body["items"]) == 50
+        assert last_items_request_params(fake)["EnableTotalRecordCount"] == ["false"]
+        assert virtual_folder_request_count(fake) == 1
+
+        for item_type, expected_total, include_types in [
+            ("movies", 800, "Movie"),
+            ("episodes", 200, "Episode"),
+            ("other", 200, "Video,MusicVideo,HomeVideo"),
+        ]:
+            filtered = await env.client.get(
+                "/api/jellyfin/items",
+                params={
+                    "library_id": lib_id,
+                    "item_type": item_type,
+                    "limit": 1,
+                },
+            )
+            assert filtered.status_code == 200, filtered.text
+            assert filtered.json()["total"] == expected_total
+            params = last_items_request_params(fake)
+            assert params["IncludeItemTypes"] == [include_types]
+
+        bad_type = await env.client.get(
+            "/api/jellyfin/items",
+            params={"library_id": lib_id, "item_type": "shows"},
+        )
+        assert bad_type.status_code == 400
+        assert "item_type" in bad_type.json()["detail"]
+
+        by_year = await env.client.get(
+            "/api/jellyfin/items",
+            params={"library_id": lib_id, "sort": "year", "limit": 50},
+        )
+        assert by_year.status_code == 200, by_year.text
+        assert by_year.json()["items"][0]["name"] == "Mixed 1199"
+        sort_params = last_items_request_params(fake)
+        assert sort_params["SortBy"] == ["ProductionYear,SortName"]
+        assert sort_params["SortOrder"] == ["Descending"]
+
+        recent = await env.client.get(
+            "/api/jellyfin/items",
+            params={"library_id": lib_id, "sort": "recent", "limit": 1},
+        )
+        assert recent.status_code == 200, recent.text
+        recent_params = last_items_request_params(fake)
+        assert recent_params["SortBy"] == ["DateCreated"]
+        assert recent_params["SortOrder"] == ["Descending"]
+
+        bad_sort = await env.client.get(
+            "/api/jellyfin/items",
+            params={"library_id": lib_id, "sort": "random"},
+        )
+        assert bad_sort.status_code == 400
+        assert "sort" in bad_sort.json()["detail"]
+
+        refreshed = await env.client.get(
+            "/api/jellyfin/libraries", params={"refresh": "true"}
+        )
+        assert refreshed.status_code == 200, refreshed.text
+        assert virtual_folder_request_count(fake) == 2
+        followed = await env.client.get(
+            "/api/jellyfin/items", params={"library_id": lib_id, "limit": 1}
+        )
+        assert followed.status_code == 200
+        assert virtual_folder_request_count(fake) == 2
+
+        env.clock.advance(61)
+        expired = await env.client.get(
+            "/api/jellyfin/items", params={"library_id": lib_id, "limit": 1}
+        )
+        assert expired.status_code == 200
+        assert virtual_folder_request_count(fake) == 3
+    finally:
+        fake.stop()
+
+
+async def test_jellyfin_browsing_fetches_locations_once_across_concurrent_pages(
+    env: Harness,
+) -> None:
+    fake = FakeJellyfin(env.root / "jellyfin-concurrent")
+    try:
+        fake.add_library(LIB_ID, "Movies")
+        fake.add_item(ITEM_ID, fake.media_root / "Movie.mkv", name="Movie")
+        await configure_jellyfin(env, fake)
+        responses = await asyncio.gather(
+            *[
+                env.client.get(
+                    "/api/jellyfin/items",
+                    params={"library_id": LIB_ID, "limit": 1},
+                )
+                for _ in range(5)
+            ]
+        )
+        assert all(response.status_code == 200 for response in responses)
+        assert all(response.json()["total"] == 1 for response in responses)
+        assert virtual_folder_request_count(fake) == 1
+        item_requests = [
+            path
+            for method, path in fake.requests
+            if method == "GET" and path.startswith("/Items?")
+        ]
+        assert len(item_requests) == 5
     finally:
         fake.stop()
 
@@ -1247,6 +1437,98 @@ async def test_jellyfin_reuses_cached_source_across_jobs_and_previews(env: Harne
         )
         assert any(entry["id"] == preview_body["id"] for entry in ready["preview_sessions"])
         assert fake.downloads == [ITEM_ID]
+    finally:
+        fake.stop()
+
+
+async def test_jellyfin_cache_invalidates_when_remote_source_changes(env: Harness) -> None:
+    media_root = env.root / "jellyfin-media"
+    fake = FakeJellyfin(media_root)
+    movie_dir = media_root / "Movies" / "Movie (2021)"
+    movie_dir.mkdir(parents=True)
+    original = movie_dir / "Movie (2021).mkv"
+    make_tiny_mkv(original, duration=1.0)
+    first_bytes = original.read_bytes()
+    try:
+        fake.add_library(LIB_ID, "Movies")
+        fake.add_item(ITEM_ID, original, name="Movie", ProductionYear=2021)
+        with fake.lock:
+            fake.items[ITEM_ID]["MediaSources"] = [
+                {
+                    "Path": str(original),
+                    "Size": len(first_bytes),
+                    "ETag": "etag-v1",
+                }
+            ]
+        await configure_jellyfin(env, fake)
+        pipeline = await env.create_pipeline(
+            "Upscale", [{"worker": "realviformer", "options": {}}]
+        )
+        first = await env.client.post(
+            "/api/items",
+            json={
+                "source": {"type": "jellyfin", "item_id": ITEM_ID},
+                "pipeline_id": pipeline["id"],
+            },
+        )
+        assert first.status_code == 201, first.text
+        first_item = first.json()
+        assert first_item["status"] == "downloading"
+        await env.wait_item(
+            first_item["id"], lambda entry: entry["status"] in ("queued", "running")
+        )
+        first_cache = env.library / first_item["source_relpath"]
+        assert first_cache.read_bytes() == first_bytes
+        assert fake.downloads == [ITEM_ID]
+        await env.client.post(f"/api/items/{first_item['id']}/cancel")
+        await env.wait_status(first_item["id"], "cancelled")
+
+        make_tiny_mkv(original, duration=1.5, source="smptebars")
+        second_bytes = original.read_bytes()
+        assert second_bytes != first_bytes
+        with fake.lock:
+            fake.items[ITEM_ID]["MediaSources"] = [
+                {
+                    "Path": str(original),
+                    "Size": len(second_bytes),
+                    "ETag": "etag-v2",
+                }
+            ]
+        second = await env.client.post(
+            "/api/items",
+            json={
+                "source": {"type": "jellyfin", "item_id": ITEM_ID},
+                "pipeline_id": pipeline["id"],
+            },
+        )
+        assert second.status_code == 201, second.text
+        second_item = second.json()
+        assert second_item["status"] == "downloading"
+        assert second_item["source_relpath"] != first_item["source_relpath"]
+        await env.wait_item(
+            second_item["id"], lambda entry: entry["status"] in ("queued", "running")
+        )
+        second_cache = env.library / second_item["source_relpath"]
+        assert second_cache.read_bytes() == second_bytes
+        assert first_cache.read_bytes() == first_bytes
+        assert fake.downloads == [ITEM_ID, ITEM_ID]
+        await env.client.post(f"/api/items/{second_item['id']}/cancel")
+        await env.wait_status(second_item["id"], "cancelled")
+
+        # A preview resolves the same remote fingerprint and reuses the refreshed copy.
+        preview = await env.client.post(
+            "/api/previews/sessions",
+            json={
+                "source_jellyfin_id": ITEM_ID,
+                "timestamp": 0,
+                "duration": 1,
+                "candidates": [{"label": "Real", "pipeline_id": pipeline["id"]}],
+            },
+        )
+        assert preview.status_code == 201, preview.text
+        assert preview.json()["source_relpath"] == second_item["source_relpath"]
+        assert preview.json()["clip_status"] == "pending"
+        assert fake.downloads == [ITEM_ID, ITEM_ID]
     finally:
         fake.stop()
 

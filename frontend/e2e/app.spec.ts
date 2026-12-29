@@ -660,7 +660,7 @@ test('editing an item pipeline keeps its displayed custom output filename', asyn
     return current.items.find((entry: { id: string }) => entry.id === id);
   }, item.id);
   expect(updated.pipeline_slug).toBe(target.slug);
-  expect(updated.output_relpath).toBe(`${target.slug}/outputs/special.mkv`);
+  expect(updated.output_relpath).toBe(`outputs/${target.slug}/special.mkv`);
   await waitForAllTerminal(page);
 });
 
@@ -1409,7 +1409,7 @@ test('Jellyfin settings, browsing, full-run delivery and inspector status', asyn
   await composer.locator('.work-mode').getByRole('button', { name: 'Preview' }).click();
   await expect(composer.getByText('The Jellyfin item downloads first')).toBeVisible();
   await composer.locator('.work-mode').getByRole('button', { name: 'Full run' }).click();
-  await expect(composer.locator('.output-preview')).toContainText('upscale/outputs/Movie (2021) - Enhanced (Upscale).mkv');
+  await expect(composer.locator('.output-preview')).toContainText('outputs/upscale/Movie (2021) - Enhanced (Upscale).mkv');
   const renameOriginal = composer.getByLabel(/Keep the Jellyfin original as/);
   await expect(renameOriginal).not.toBeChecked();
   await expect(composer).toContainText('Movie (2021) - Original.mkv');
@@ -1462,6 +1462,109 @@ test('Jellyfin settings, browsing, full-run delivery and inspector status', asyn
   await expect(prefilled).toHaveCount(0);
 });
 
+
+test('Jellyfin large library browsing filters, sorts, virtualizes and auto-loads pages', async ({
+  page,
+}) => {
+  await openApp(page);
+  await page.locator('.topbar').getByRole('button', { name: 'New job', exact: true }).click();
+  const composer = page.locator('.work-composer-modal');
+  await composer.getByRole('button', { name: 'Jellyfin', exact: true }).click();
+  const picker = composer.locator('.jellyfin-picker');
+  const summary = picker.locator('.jellyfin-summary');
+  await expect(picker.getByLabel('Jellyfin library')).toBeVisible();
+  await picker.getByLabel('Jellyfin library').selectOption({ label: 'Zzz Large Library' });
+  await expect(summary).toHaveText('Loaded 50 of 600 items');
+
+  const entries = picker.locator('.jellyfin-entry');
+  await expect(entries.first()).toContainText('Mixed 000');
+  const rendered = await entries.count();
+  expect(rendered).toBeGreaterThan(0);
+  expect(rendered).toBeLessThan(50);
+
+  const list = picker.locator('.jellyfin-list');
+  await list.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  await expect(summary).toHaveText('Loaded 100 of 600 items');
+  expect(await entries.count()).toBeLessThan(50);
+
+  await picker.getByLabel('Item type').selectOption('movies');
+  await expect(summary).toHaveText('Loaded 50 of 400 items');
+  await picker.getByLabel('Item type').selectOption('episodes');
+  await expect(summary).toHaveText('Loaded 50 of 100 items');
+  await picker.getByLabel('Item type').selectOption('other');
+  await expect(summary).toHaveText('Loaded 50 of 100 items');
+  await picker.getByLabel('Item type').selectOption('all');
+  await expect(summary).toHaveText('Loaded 50 of 600 items');
+
+  await picker.getByLabel('Sort by').selectOption('year');
+  await expect(summary).toHaveText('Loaded 50 of 600 items');
+  await expect(entries.first()).toContainText('Mixed 599');
+  await expect.poll(() => list.evaluate((element) => element.scrollTop)).toBe(0);
+  await entries.first().click();
+  await expect(composer.locator('.selected-source')).toContainText('Mixed 599.mkv');
+});
+
+test('Jellyfin browsing aborts stale searches and keeps previous results visible', async ({
+  page,
+}) => {
+  await openApp(page);
+  await page.locator('.topbar').getByRole('button', { name: 'New job', exact: true }).click();
+  const composer = page.locator('.work-composer-modal');
+  await composer.getByRole('button', { name: 'Jellyfin', exact: true }).click();
+  const picker = composer.locator('.jellyfin-picker');
+  const oldEntry = picker.locator('.jellyfin-entry', { hasText: 'Movie (2021)' });
+  await expect(oldEntry).toBeVisible();
+
+  const failed: string[] = [];
+  page.on('requestfailed', (request) => {
+    if (request.url().includes('/api/jellyfin/items?')) failed.push(request.url());
+  });
+  let slowStarted!: () => void;
+  const slowRequested = new Promise<void>((resolve) => (slowStarted = resolve));
+  let releaseSlow!: () => void;
+  const slowReleased = new Promise<void>((resolve) => (releaseSlow = resolve));
+  const itemsRoute = /\/api\/jellyfin\/items(\?|$)/;
+  const handler = async (route: import('@playwright/test').Route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/jellyfin/items' && url.searchParams.get('search') === 'SlowQuery') {
+      slowStarted();
+      await slowReleased;
+      await route.continue().catch(() => {});
+      return;
+    }
+    await route.continue().catch(() => {});
+  };
+  await page.route(itemsRoute, handler);
+  try {
+    const searchInput = picker.getByLabel('Search items');
+    await searchInput.fill('SlowQuery');
+    await slowRequested;
+    await expect(oldEntry).toBeVisible();
+    await expect(picker.locator('.jellyfin-foot')).toContainText('Updating results…');
+
+    const movieResponse = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
+        url.pathname === '/api/jellyfin/items' &&
+        url.searchParams.get('search') === 'Movie' &&
+        response.ok()
+      );
+    });
+    await searchInput.fill('Movie');
+    await expect.poll(() => failed.some((url) => url.includes('search=SlowQuery'))).toBe(true);
+    releaseSlow();
+    await movieResponse;
+    await expect(picker.locator('.jellyfin-foot')).not.toContainText('Updating results…');
+    await expect(picker.locator('.jellyfin-summary')).toHaveText('1 item');
+    await expect(oldEntry).toBeVisible();
+    await expect(picker.locator('.error')).toHaveCount(0);
+  } finally {
+    releaseSlow();
+    await page.unroute(itemsRoute, handler);
+  }
+});
 
 test('Jellyfin preview downloads source, renders and never delivers', async ({ page }) => {
   await openApp(page);

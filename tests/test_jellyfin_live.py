@@ -12,8 +12,10 @@ then exercises enhancia-server and the plugin against the real Jellyfin REST API
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -25,6 +27,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import pytest
@@ -53,6 +56,12 @@ SHOW_EPISODE_FILES = {
     "Queue Show S01E01.mkv": 1.0,
     "Queue Show S01E02.mkv": 2.0,
 }
+AUDIT_RENAME_MOVIE = "Audit Rename Movie (2021)"
+AUDIT_FAILURE_MOVIE = "Audit Failure Movie (2022)"
+AUDIT_CRASH_MOVE_MOVIE = "Audit Crash Move Movie (2018)"
+AUDIT_CRASH_COMMIT_MOVIE = "Audit Crash Commit Movie (2017)"
+QUOTA_MOVIE = "Quota Movie (2025)"
+QUOTA_CONTAINER_DIR = f"/media/Movies/Quota/{QUOTA_MOVIE}"
 MOVIES = [
     ("Test Movie (2024)", "mkv", 2.0, "Test Movie (2024).mkv"),
     ("Plugin Check (2025)", "mkv", 1.0, "Plugin Check (2025).mkv"),
@@ -61,6 +70,10 @@ MOVIES = [
     ("Wrong Name Movie (2021)", "mkv", 1.0, "A1_00.mkv"),
     (SOURCE_PICK_MOVIE, "mkv", 2.0, "Source Pick Movie (2020).mkv"),
     ("Rollback Movie (2019)", "mkv", 1.0, "Rollback Movie (2019).mkv"),
+    (AUDIT_RENAME_MOVIE, "mkv", 1.0, f"{AUDIT_RENAME_MOVIE}.mkv"),
+    (AUDIT_FAILURE_MOVIE, "mkv", 1.0, f"{AUDIT_FAILURE_MOVIE}.mkv"),
+    (AUDIT_CRASH_MOVE_MOVIE, "mkv", 1.0, f"{AUDIT_CRASH_MOVE_MOVIE}.mkv"),
+    (AUDIT_CRASH_COMMIT_MOVIE, "mkv", 1.0, f"{AUDIT_CRASH_COMMIT_MOVIE}.mkv"),
 ]
 
 
@@ -173,6 +186,7 @@ class LiveJellyfin:
     show_id: str
     episode_ids: dict[str, str]
     container: str
+    config_dir: Path
 
     def movie_dir(self, name: str) -> Path:
         return self.movie_file(name).parent
@@ -255,6 +269,86 @@ class LiveJellyfin:
             headers=self.auth_headers(),
             timeout=10.0,
         )
+
+
+def _container_files(container: str, directory: str) -> list[str]:
+    result = _run_docker(
+        "exec",
+        container,
+        "sh",
+        "-c",
+        f"ls -1A {shlex.quote(directory)}",
+    )
+    return sorted(line for line in result.stdout.splitlines() if line)
+
+
+def _container_sha256(container: str, path: str) -> str:
+    result = _run_docker("exec", container, "sha256sum", path)
+    return result.stdout.split()[0]
+
+
+def _aborted_upload(
+    url: str,
+    item_id: str,
+    filename: str,
+    upload_id: str,
+    api_key: str,
+    *,
+    declared_length: int,
+    partial_body: bytes,
+    original_filename: str | None = None,
+) -> None:
+    parsed = urlsplit(url)
+    assert parsed.hostname is not None and parsed.port is not None
+    params: dict[str, str] = {"filename": filename, "uploadId": upload_id}
+    if original_filename is not None:
+        params["originalFilename"] = original_filename
+    request = (
+        f"POST /Enhancia/Upload/{item_id}?{urlencode(params)} HTTP/1.1\r\n"
+        f"Host: {parsed.hostname}:{parsed.port}\r\n"
+        f'Authorization: MediaBrowser Token="{api_key}"\r\n'
+        "Content-Type: application/octet-stream\r\n"
+        f"Content-Length: {declared_length}\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).encode() + partial_body
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=10.0) as sock:
+        sock.sendall(request)
+        sock.shutdown(socket.SHUT_WR)
+        try:
+            sock.recv(4096)
+        except OSError:
+            pass
+
+
+def _start_partial_upload(
+    url: str,
+    item_id: str,
+    filename: str,
+    upload_id: str,
+    api_key: str,
+    *,
+    declared_length: int,
+    partial_body: bytes,
+    original_filename: str | None = None,
+) -> socket.socket:
+    parsed = urlsplit(url)
+    assert parsed.hostname is not None and parsed.port is not None
+    params: dict[str, str] = {"filename": filename, "uploadId": upload_id}
+    if original_filename is not None:
+        params["originalFilename"] = original_filename
+    request = (
+        f"POST /Enhancia/Upload/{item_id}?{urlencode(params)} HTTP/1.1\r\n"
+        f"Host: {parsed.hostname}:{parsed.port}\r\n"
+        f'Authorization: MediaBrowser Token="{api_key}"\r\n'
+        "Content-Type: application/octet-stream\r\n"
+        f"Content-Length: {declared_length}\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).encode() + partial_body
+    sock = socket.create_connection((parsed.hostname, parsed.port), timeout=30.0)
+    sock.sendall(request)
+    return sock
 
 
 def _run_docker(*args: str, check: bool = True, timeout: float = 300.0) -> subprocess.CompletedProcess[str]:
@@ -522,6 +616,17 @@ def live_jellyfin(tmp_path_factory: pytest.TempPathFactory):
                 duration=1.0,
                 source="smptebars",
             )
+    audit_dir = movies_root / AUDIT_RENAME_MOVIE
+    (audit_dir / f"{AUDIT_RENAME_MOVIE}.en.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nAudit subtitle\n",
+        encoding="utf-8",
+    )
+    (audit_dir / f"{AUDIT_RENAME_MOVIE}.nfo").write_text(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<movie><title>Audit NFO Title</title>"
+        "<plot>Audit NFO plot</plot></movie>\n",
+        encoding="utf-8",
+    )
     episode_files: dict[str, Path] = {}
     for filename, duration in SHOW_EPISODE_FILES.items():
         episode_path = shows_root / SHOW_NAME / "Season 01" / filename
@@ -540,6 +645,8 @@ def live_jellyfin(tmp_path_factory: pytest.TempPathFactory):
         f"127.0.0.1:{port}:8096",
         "--add-host",
         "host.docker.internal:host-gateway",
+        "-e",
+        "ENHANCIA_TEST_CRASH=after-moves:audit-crash-move,after-commit:audit-crash-commit",
         "-v",
         f"{config_dir}:/config",
         "-v",
@@ -602,12 +709,19 @@ def live_jellyfin(tmp_path_factory: pytest.TempPathFactory):
             refresh = client.post("/Library/Refresh", headers=headers)
             assert refresh.status_code == 204, refresh.text
             by_name = _wait_item_names(
-                client, headers, [name for name, _, _, _ in MOVIES], timeout=40.0
+                client,
+                headers,
+                [name for name, _, _, _ in MOVIES],
+                timeout=40.0,
             )
             show_id = ""
             episode_ids: dict[str, str] = {}
             show_deadline = time.monotonic() + 40.0
+            next_refresh = time.monotonic() + 8.0
             while time.monotonic() < show_deadline:
+                if time.monotonic() >= next_refresh:
+                    client.post("/Library/Refresh", headers=headers)
+                    next_refresh = time.monotonic() + 8.0
                 response = client.get(
                     "/Items",
                     params={
@@ -686,6 +800,7 @@ def live_jellyfin(tmp_path_factory: pytest.TempPathFactory):
                 show_id=show_id,
                 episode_ids=episode_ids,
                 container=container,
+                config_dir=config_dir,
             )
     except BaseException as exc:
         logs = _run_docker("logs", container, check=False, timeout=30.0)
@@ -703,6 +818,53 @@ def live_jellyfin(tmp_path_factory: pytest.TempPathFactory):
 
 async def configure_jellyfin(env: Harness, live: LiveJellyfin) -> None:
     await env.update_settings(jellyfin={"url": live.url, "api_key": live.api_key})
+
+
+def _wait_restarted_jellyfin(live: LiveJellyfin) -> None:
+    headers = live.auth_headers()
+    with httpx.Client(base_url=live.url, timeout=30.0) as client:
+        _wait_http(client, "GET", "/System/Info/Public", timeout=90.0)
+        _wait_http(client, "GET", "/System/Info", headers=headers, timeout=90.0)
+
+
+def _wait_renamed_item(
+    live: LiveJellyfin,
+    name: str,
+    enhanced_name: str,
+    original_name: str,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        response = httpx.get(
+            f"{live.url}/Items",
+            params={
+                "Recursive": "true",
+                "IncludeItemTypes": "Movie",
+                "Fields": "Path,MediaSources",
+                "EnableTotalRecordCount": "true",
+            },
+            headers=live.auth_headers(),
+            timeout=10.0,
+        )
+        if response.status_code == 200:
+            rows = response.json().get("Items")
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("Name") != name:
+                        continue
+                    paths = [
+                        str(source.get("Path") or "")
+                        for source in (row.get("MediaSources") or [])
+                        if isinstance(source, dict)
+                    ]
+                    if any(path.endswith(enhanced_name) for path in paths) and any(
+                        path.endswith(original_name) for path in paths
+                    ):
+                        return row
+        time.sleep(0.25)
+    raise AssertionError(
+        f"renamed item {name!r} with {enhanced_name!r} and {original_name!r} not found"
+    )
 
 
 def wait_for_media_source(
@@ -1870,3 +2032,982 @@ async def test_live_jellyfin_rename_original_preserves_metadata_and_versions(
     assert delivered2["jellyfin_original_path"] is None
     assert renamed_original.read_bytes() == original_bytes
     assert not (movie_dir / f"{name} - Original 2.mkv").exists()
+
+
+def _external_subtitles(item: dict[str, Any]) -> list[dict[str, Any]]:
+    streams = item.get("MediaStreams")
+    if not isinstance(streams, list):
+        return []
+    return [
+        stream
+        for stream in streams
+        if isinstance(stream, dict)
+        and stream.get("Type") == "Subtitle"
+        and (
+            stream.get("IsExternal") is True
+            or str(stream.get("Path") or "").lower().endswith(".srt")
+        )
+    ]
+
+
+def _wait_container_files(
+    container: str, directory: str, expected: list[str], timeout: float = 5.0
+) -> list[str]:
+    deadline = time.monotonic() + timeout
+    last: list[str] = []
+    while time.monotonic() < deadline:
+        last = _container_files(container, directory)
+        if last == sorted(expected):
+            return last
+        time.sleep(0.05)
+    return last
+
+
+async def test_live_jellyfin_browse_filters_sorts_and_totals(
+    env: Harness, live_jellyfin: LiveJellyfin
+) -> None:
+    await configure_jellyfin(env, live_jellyfin)
+    libraries = await env.client.get("/api/jellyfin/libraries", params={"refresh": "true"})
+    assert libraries.status_code == 200, libraries.text
+    by_name = {entry["name"]: entry["id"] for entry in libraries.json()}
+    assert "Movies" in by_name and "Shows" in by_name
+    movies_library = by_name["Movies"]
+    shows_library = by_name["Shows"]
+
+    all_movies = await env.client.get(
+        "/api/jellyfin/items",
+        params={"library_id": movies_library, "limit": 1},
+    )
+    assert all_movies.status_code == 200, all_movies.text
+    all_total = all_movies.json()["total"]
+    assert all_total >= len(MOVIES), all_movies.json()
+
+    movies_only = await env.client.get(
+        "/api/jellyfin/items",
+        params={"library_id": movies_library, "item_type": "movies", "limit": 1},
+    )
+    assert movies_only.status_code == 200, movies_only.text
+    assert movies_only.json()["total"] == all_total
+
+    no_episodes = await env.client.get(
+        "/api/jellyfin/items",
+        params={"library_id": movies_library, "item_type": "episodes", "limit": 1},
+    )
+    assert no_episodes.status_code == 200, no_episodes.text
+    assert no_episodes.json()["total"] == 0
+
+    episodes = await env.client.get(
+        "/api/jellyfin/items",
+        params={"library_id": shows_library, "item_type": "episodes", "limit": 10},
+    )
+    assert episodes.status_code == 200, episodes.text
+    assert episodes.json()["total"] == len(SHOW_EPISODE_FILES)
+    assert len(episodes.json()["items"]) == len(SHOW_EPISODE_FILES)
+
+    by_year = await env.client.get(
+        "/api/jellyfin/items",
+        params={"library_id": movies_library, "sort": "year", "limit": 3},
+    )
+    assert by_year.status_code == 200, by_year.text
+    assert "Plugin Check" in by_year.json()["items"][0]["name"], by_year.json()
+
+    recent = await env.client.get(
+        "/api/jellyfin/items",
+        params={"library_id": movies_library, "sort": "recent", "limit": 3},
+    )
+    assert recent.status_code == 200, recent.text
+    assert len(recent.json()["items"]) == 3
+
+    later_page = await env.client.get(
+        "/api/jellyfin/items",
+        params={
+            "library_id": movies_library,
+            "start": 1,
+            "limit": 2,
+            "with_total": "false",
+        },
+    )
+    assert later_page.status_code == 200, later_page.text
+    body = later_page.json()
+    assert body["total"] is None
+    assert len(body["items"]) == 2
+
+
+async def test_live_jellyfin_aborted_upload_disk_full_and_concurrency(
+    live_jellyfin: LiveJellyfin,
+) -> None:
+    movie_dir = live_jellyfin.movie_dir(AUDIT_FAILURE_MOVIE)
+    container_dir = f"/media/Movies/{AUDIT_FAILURE_MOVIE}"
+    original = live_jellyfin.movie_file(AUDIT_FAILURE_MOVIE)
+    original_bytes = original.read_bytes()
+    original_name = original.name
+    item_id = live_jellyfin.item_ids[AUDIT_FAILURE_MOVIE]
+    assert sorted(path.name for path in movie_dir.iterdir()) == [original_name]
+    assert _container_files(live_jellyfin.container, container_dir) == [original_name]
+
+    partial = b"partial-upload-" * 1000
+    _aborted_upload(
+        live_jellyfin.url,
+        item_id,
+        f"{AUDIT_FAILURE_MOVIE} - Aborted.mkv",
+        "audit-aborted",
+        live_jellyfin.api_key,
+        declared_length=len(partial) + 500_000,
+        partial_body=partial,
+    )
+    _aborted_upload(
+        live_jellyfin.url,
+        item_id,
+        f"{AUDIT_FAILURE_MOVIE} - Enhanced (Upscale).mkv",
+        "audit-aborted-rename",
+        live_jellyfin.api_key,
+        declared_length=len(partial) + 500_000,
+        partial_body=partial,
+        original_filename=f"{AUDIT_FAILURE_MOVIE} - Original.mkv",
+    )
+    assert _wait_container_files(
+        live_jellyfin.container, container_dir, [original_name]
+    ) == [original_name]
+    assert original.read_bytes() == original_bytes
+
+    payload_a = b"concurrent-a-" * 1000
+    payload_b = b"concurrent-b-" * 2000
+    results = await asyncio.gather(
+        asyncio.to_thread(
+            live_jellyfin.upload,
+            item_id,
+            f"{AUDIT_FAILURE_MOVIE} - Concurrent A.mkv",
+            "audit-concurrent-a",
+            payload_a,
+        ),
+        asyncio.to_thread(
+            live_jellyfin.upload,
+            item_id,
+            f"{AUDIT_FAILURE_MOVIE} - Concurrent B.mkv",
+            "audit-concurrent-b",
+            payload_b,
+        ),
+    )
+    assert [response.status_code for response in results] == [201, 201], [
+        response.text for response in results
+    ]
+    assert (movie_dir / f"{AUDIT_FAILURE_MOVIE} - Concurrent A.mkv").read_bytes() == payload_a
+    assert (movie_dir / f"{AUDIT_FAILURE_MOVIE} - Concurrent B.mkv").read_bytes() == payload_b
+    assert original.read_bytes() == original_bytes
+
+
+
+async def test_live_jellyfin_rename_preserves_sidecars_metadata_users_and_image(
+    env: Harness, live_jellyfin: LiveJellyfin, tmp_path: Path
+) -> None:
+    await configure_jellyfin(env, live_jellyfin)
+    name = AUDIT_RENAME_MOVIE
+    item_id = live_jellyfin.item_ids[name]
+    movie_dir = live_jellyfin.movie_dir(name)
+    original = live_jellyfin.movie_file(name)
+    original_bytes = original.read_bytes()
+    headers = live_jellyfin.auth_headers()
+
+    with httpx.Client(base_url=live_jellyfin.url, timeout=15.0) as client:
+        detail_before = client.get(
+            f"/Items/{item_id}",
+            params={
+                "userId": live_jellyfin.user_id,
+                "Fields": "Path,MediaSources,MediaStreams,Overview,ProviderIds,ProductionYear",
+            },
+            headers=headers,
+        )
+        assert detail_before.status_code == 200, detail_before.text
+        before_body = detail_before.json()
+        deadline = time.monotonic() + 45.0
+        while not _external_subtitles(before_body) and time.monotonic() < deadline:
+            time.sleep(0.25)
+            refreshed = client.get(
+                f"/Items/{item_id}",
+                params={
+                    "userId": live_jellyfin.user_id,
+                    "Fields": "Path,MediaSources,MediaStreams,Overview,ProviderIds,ProductionYear",
+                },
+                headers=headers,
+            )
+            if refreshed.status_code == 200:
+                before_body = refreshed.json()
+        assert _external_subtitles(before_body), before_body
+
+        poster = tmp_path / "poster.png"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x48:d=1",
+                "-frames:v",
+                "1",
+                str(poster),
+            ],
+            check=True,
+        )
+        png = poster.read_bytes()
+        admin_auth = client.post(
+            "/Users/AuthenticateByName",
+            json={"Username": BOOTSTRAP_USER, "Pw": BOOTSTRAP_PASSWORD},
+            headers={
+                "Authorization": (
+                    'MediaBrowser Client="EnhanciaAudit", Device="pytest", '
+                    'DeviceId="enhancia-audit", Version="1.0"'
+                )
+            },
+        )
+        assert admin_auth.status_code == 200, admin_auth.text
+        admin_token = str(admin_auth.json()["AccessToken"])
+        image_headers = {"Authorization": f'MediaBrowser Token="{admin_token}"'}
+        uploaded_image = client.post(
+            f"/Items/{item_id}/Images/Primary",
+            headers={**image_headers, "Content-Type": "image/png"},
+            content=base64.b64encode(png),
+        )
+        assert uploaded_image.status_code in (200, 204), (
+            uploaded_image.status_code,
+            uploaded_image.text,
+        )
+        image_before = client.get(
+            f"/Items/{item_id}/Images/Primary", headers=image_headers
+        )
+        assert image_before.status_code == 200, image_before.text
+        assert len(image_before.content) > 0
+
+        second_user = client.post(
+            "/Users/New", headers=headers, json={"Name": "audit-second-user"}
+        )
+        assert second_user.status_code == 200, second_user.text
+        second_user_id = str(second_user.json()["Id"])
+        assert second_user_id != live_jellyfin.user_id
+
+        expected_user_data: dict[str, dict[str, Any]] = {}
+        for uid, ticks in (
+            (live_jellyfin.user_id, 12_345_678),
+            (second_user_id, 87_654_321),
+        ):
+            played = client.post(
+                f"/Users/{uid}/PlayedItems/{item_id}", headers=headers
+            )
+            assert played.status_code in (200, 204), played.text
+            favorite = client.post(
+                f"/Users/{uid}/FavoriteItems/{item_id}", headers=headers
+            )
+            assert favorite.status_code in (200, 204), favorite.text
+            current = client.get(f"/Users/{uid}/Items/{item_id}", headers=headers)
+            assert current.status_code == 200, current.text
+            current_data = current.json().get("UserData") or {}
+            updated = client.post(
+                f"/Users/{uid}/Items/{item_id}/UserData",
+                headers=headers,
+                json={
+                    "PlaybackPositionTicks": ticks,
+                    "Played": True,
+                    "IsFavorite": True,
+                    "PlayCount": current_data.get("PlayCount", 1),
+                    "LastPlayedDate": current_data.get("LastPlayedDate"),
+                },
+            )
+            assert updated.status_code in (200, 204), updated.text
+            stored = client.get(f"/Users/{uid}/Items/{item_id}", headers=headers)
+            assert stored.status_code == 200, stored.text
+            expected_user_data[uid] = stored.json().get("UserData") or {}
+            assert expected_user_data[uid].get("Played") is True
+            assert expected_user_data[uid].get("IsFavorite") is True
+            assert int(expected_user_data[uid].get("PlaybackPositionTicks") or 0) == ticks
+
+        final_before = client.get(
+            f"/Items/{item_id}",
+            params={
+                "userId": live_jellyfin.user_id,
+                "Fields": "Path,MediaSources,MediaStreams,Overview,ProviderIds,ProductionYear",
+            },
+            headers=headers,
+        )
+        assert final_before.status_code == 200, final_before.text
+        before_body = final_before.json()
+        assert before_body.get("Overview") == "Audit NFO plot"
+        assert _external_subtitles(before_body), before_body.get("MediaStreams")
+
+    pipeline = await env.create_pipeline(
+        "Upscale", [{"worker": "realviformer", "options": {}}]
+    )
+    created = await env.client.post(
+        "/api/items",
+        json={
+            "source": {"type": "jellyfin", "item_id": item_id},
+            "pipeline_id": pipeline["id"],
+            "jellyfin_rename_original": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    item = created.json()
+    queued = await env.wait_item(
+        item["id"], lambda entry: entry["status"] in ("queued", "running"), timeout=20.0
+    )
+    job = await active_job_for_item(env, "realviformer", queued)
+    env.workers["realviformer"].complete_job(job)
+    delivered = await env.wait_item(
+        item["id"],
+        lambda entry: entry["jellyfin_delivery_state"] == "delivered",
+        timeout=30.0,
+    )
+
+    enhanced = movie_dir / f"{name} - Enhanced (Upscale).mkv"
+    renamed_original = movie_dir / f"{name} - Original.mkv"
+    assert enhanced.is_file()
+    assert renamed_original.is_file()
+    assert not original.exists()
+    assert renamed_original.read_bytes() == original_bytes
+    assert enhanced.read_bytes() == (
+        env.library / delivered["output_relpath"]
+    ).read_bytes()
+    renamed_subtitle = movie_dir / f"{name} - Original.en.srt"
+    renamed_nfo = movie_dir / f"{name} - Original.nfo"
+    assert renamed_subtitle.is_file()
+    assert renamed_nfo.is_file()
+    assert not (movie_dir / f"{name}.en.srt").exists()
+    assert not (movie_dir / f"{name}.nfo").exists()
+    assert delivered["jellyfin_original_path"].endswith(f"/{renamed_original.name}")
+    new_item_id = delivered["jellyfin_item_id"]
+    assert new_item_id != item_id
+
+    with httpx.Client(base_url=live_jellyfin.url, timeout=15.0) as client:
+        detail_deadline = time.monotonic() + 25.0
+        after_body: dict[str, Any] = {}
+        while time.monotonic() < detail_deadline:
+            detail_after = client.get(
+                f"/Items/{new_item_id}",
+                params={
+                    "userId": live_jellyfin.user_id,
+                    "Fields": "Path,MediaSources,MediaStreams,Overview,ProviderIds,ProductionYear",
+                },
+                headers=headers,
+            )
+            if detail_after.status_code == 200:
+                after_body = detail_after.json()
+                paths = [
+                    str(source.get("Path") or "")
+                    for source in (after_body.get("MediaSources") or [])
+                    if isinstance(source, dict)
+                ]
+                if any(path.endswith(enhanced.name) for path in paths) and any(
+                    path.endswith(renamed_original.name) for path in paths
+                ):
+                    break
+            time.sleep(0.25)
+        assert after_body, "renamed Jellyfin item did not become available"
+        assert after_body.get("Name") == before_body.get("Name")
+        assert after_body.get("Overview") == before_body.get("Overview")
+        assert after_body.get("ProviderIds") == before_body.get("ProviderIds")
+        assert after_body.get("ProductionYear") == before_body.get("ProductionYear")
+        original_source_id = next(
+            str(source.get("Id"))
+            for source in (after_body.get("MediaSources") or [])
+            if isinstance(source, dict)
+            and str(source.get("Path") or "").endswith(renamed_original.name)
+        )
+        playback = client.post(
+            f"/Items/{new_item_id}/PlaybackInfo",
+            params={"userId": live_jellyfin.user_id},
+            headers=headers,
+            json={"MediaSourceId": original_source_id},
+        )
+        assert playback.status_code == 200, playback.text
+        playback_sources = playback.json().get("MediaSources") or []
+        original_playback = next(
+            (
+                source
+                for source in playback_sources
+                if isinstance(source, dict)
+                and str(source.get("Path") or "").endswith(renamed_original.name)
+            ),
+            None,
+        )
+        assert original_playback is not None, playback_sources
+        assert _external_subtitles(original_playback), original_playback
+        image_after = client.get(
+            f"/Items/{new_item_id}/Images/Primary", headers=image_headers
+        )
+        assert image_after.status_code == 200, image_after.text
+        assert len(image_after.content) > 0
+        for uid, expected in expected_user_data.items():
+            after_user = client.get(f"/Users/{uid}/Items/{new_item_id}", headers=headers)
+            assert after_user.status_code == 200, after_user.text
+            actual = after_user.json().get("UserData") or {}
+            assert actual.get("Played") == expected.get("Played"), (uid, actual, expected)
+            assert actual.get("IsFavorite") == expected.get("IsFavorite"), (
+                uid,
+                actual,
+                expected,
+            )
+            assert int(actual.get("PlaybackPositionTicks") or 0) == int(
+                expected.get("PlaybackPositionTicks") or 0
+            ), (uid, actual, expected)
+
+    replay = await asyncio.to_thread(
+        live_jellyfin.upload,
+        item_id,
+        enhanced.name,
+        item["id"],
+        b"should-not-replace",
+        original_filename=renamed_original.name,
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["itemId"] == new_item_id
+    assert Path(replay.json()["path"]).name == enhanced.name
+    assert enhanced.read_bytes() != b"should-not-replace"
+    assert renamed_original.read_bytes() == original_bytes
+
+    _run_docker("restart", live_jellyfin.container)
+    with httpx.Client(base_url=live_jellyfin.url, timeout=30.0) as restarted:
+        _wait_http(restarted, "GET", "/System/Info/Public", timeout=90.0)
+        _wait_http(
+            restarted,
+            "GET",
+            "/System/Info",
+            headers=headers,
+            timeout=90.0,
+        )
+        refresh: httpx.Response | None = None
+        refresh_deadline = time.monotonic() + 30.0
+        while time.monotonic() < refresh_deadline:
+            try:
+                refresh = restarted.post("/Library/Refresh", headers=headers)
+                if refresh.status_code in (200, 204):
+                    break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.5)
+        assert refresh is not None and refresh.status_code in (200, 204), (
+            refresh.text if refresh is not None else "no refresh response"
+        )
+        restart_deadline = time.monotonic() + 30.0
+        persisted: dict[str, Any] = {}
+        while time.monotonic() < restart_deadline:
+            item_response = restarted.get(
+                f"/Items/{new_item_id}",
+                params={"userId": live_jellyfin.user_id, "Fields": "MediaSources"},
+                headers=headers,
+            )
+            if item_response.status_code == 200:
+                body = item_response.json()
+                paths = [
+                    str(source.get("Path") or "")
+                    for source in (body.get("MediaSources") or [])
+                    if isinstance(source, dict)
+                ]
+                if any(path.endswith(enhanced.name) for path in paths) and any(
+                    path.endswith(renamed_original.name) for path in paths
+                ):
+                    persisted = body
+                    break
+            time.sleep(0.25)
+        assert persisted, "renamed item did not persist across Jellyfin restart/rescan"
+
+
+async def test_live_jellyfin_rename_episode_preserves_series(
+    env: Harness, live_jellyfin: LiveJellyfin
+) -> None:
+    await configure_jellyfin(env, live_jellyfin)
+    filename = "Queue Show S01E02.mkv"
+    item_id = live_jellyfin.episode_ids[filename]
+    episode_file = (
+        live_jellyfin.media_root / "Shows" / "Queue Show" / "Season 01" / filename
+    )
+    sibling = episode_file.with_name("Queue Show S01E01.mkv")
+    original_bytes = episode_file.read_bytes()
+    sibling_bytes = sibling.read_bytes()
+    headers = live_jellyfin.auth_headers()
+
+    before = await asyncio.to_thread(
+        httpx.get,
+        f"{live_jellyfin.url}/Items/{item_id}",
+        params={
+            "userId": live_jellyfin.user_id,
+            "Fields": "Path,MediaSources",
+        },
+        headers=headers,
+        timeout=10.0,
+    )
+    assert before.status_code == 200, before.text
+
+    pipeline = await env.create_pipeline(
+        "Upscale", [{"worker": "realviformer", "options": {}}]
+    )
+    created = await env.client.post(
+        "/api/items",
+        json={
+            "source": {"type": "jellyfin", "item_id": item_id},
+            "pipeline_id": pipeline["id"],
+            "jellyfin_rename_original": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    item = created.json()
+    queued = await env.wait_item(
+        item["id"], lambda entry: entry["status"] in ("queued", "running"), timeout=20.0
+    )
+    job = await active_job_for_item(env, "realviformer", queued)
+    env.workers["realviformer"].complete_job(job)
+    delivered = await env.wait_item(
+        item["id"],
+        lambda entry: entry["jellyfin_delivery_state"] == "delivered",
+        timeout=30.0,
+    )
+
+    enhanced = episode_file.with_name("Queue Show S01E02 - Enhanced (Upscale).mkv")
+    renamed_original = episode_file.with_name("Queue Show S01E02 - Original.mkv")
+    assert enhanced.is_file()
+    assert renamed_original.is_file()
+    assert not episode_file.exists()
+    assert renamed_original.read_bytes() == original_bytes
+    assert sibling.read_bytes() == sibling_bytes
+    new_item_id = delivered["jellyfin_item_id"]
+    assert new_item_id != item_id
+
+    deadline = time.monotonic() + 25.0
+    renamed_row: dict[str, Any] = {}
+    episode_rows: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        listing = httpx.get(
+            f"{live_jellyfin.url}/Items",
+            params={
+                "Recursive": "true",
+                "IncludeItemTypes": "Episode",
+                "Fields": (
+                    "Path,MediaSources,SeriesName,ParentIndexNumber,IndexNumber"
+                ),
+                "EnableTotalRecordCount": "true",
+            },
+            headers=headers,
+            timeout=10.0,
+        )
+        if listing.status_code == 200:
+            rows = listing.json().get("Items")
+            if isinstance(rows, list):
+                episode_rows = [row for row in rows if isinstance(row, dict)]
+                renamed_row = next(
+                    (row for row in episode_rows if row.get("Id") == new_item_id),
+                    {},
+                )
+                if renamed_row:
+                    break
+        time.sleep(0.25)
+    assert renamed_row, f"renamed episode missing from series: {episode_rows}"
+    assert renamed_row.get("SeriesName") == "Queue Show", renamed_row
+    assert renamed_row.get("IndexNumber") == 2, renamed_row
+    assert renamed_row.get("ParentIndexNumber") == 1, renamed_row
+    assert len(episode_rows) == len(SHOW_EPISODE_FILES), episode_rows
+
+
+
+
+async def test_live_jellyfin_restart_mid_upload_cleans_stale_temp(
+    live_jellyfin: LiveJellyfin,
+) -> None:
+    movie_dir = live_jellyfin.movie_dir(AUDIT_FAILURE_MOVIE)
+    container_dir = f"/media/Movies/{AUDIT_FAILURE_MOVIE}"
+    original = live_jellyfin.movie_file(AUDIT_FAILURE_MOVIE)
+    original_bytes = original.read_bytes()
+    item_id = live_jellyfin.item_ids[AUDIT_FAILURE_MOVIE]
+    headers = live_jellyfin.auth_headers()
+    partial = b"crash-partial-" * 10_000
+    sock = _start_partial_upload(
+        live_jellyfin.url,
+        item_id,
+        f"{AUDIT_FAILURE_MOVIE} - Crash.mkv",
+        "audit-crash",
+        live_jellyfin.api_key,
+        declared_length=len(partial) + 5_000_000,
+        partial_body=partial,
+    )
+    try:
+        time.sleep(0.5)
+        _run_docker("restart", live_jellyfin.container)
+        with httpx.Client(base_url=live_jellyfin.url, timeout=30.0) as client:
+            _wait_http(client, "GET", "/System/Info/Public", timeout=90.0)
+            _wait_http(client, "GET", "/System/Info", headers=headers, timeout=90.0)
+    finally:
+        sock.close()
+
+    assert original.read_bytes() == original_bytes
+    files = _container_files(live_jellyfin.container, container_dir)
+    assert f"{AUDIT_FAILURE_MOVIE} - Crash.mkv" not in files
+    assert ".enhancia-upload-audit-crash.json" not in files
+
+    retry_payload = b"crash-retry-payload-" * 1000
+    retry = await asyncio.to_thread(
+        live_jellyfin.upload,
+        item_id,
+        f"{AUDIT_FAILURE_MOVIE} - Crash Retry.mkv",
+        "audit-crash",
+        retry_payload,
+    )
+    assert retry.status_code == 201, retry.text
+    assert (
+        movie_dir / f"{AUDIT_FAILURE_MOVIE} - Crash Retry.mkv"
+    ).read_bytes() == retry_payload
+    assert original.read_bytes() == original_bytes
+    files_after = _container_files(live_jellyfin.container, container_dir)
+    assert not any(
+        name.startswith(".enhancia-upload-audit-crash-") and name.endswith(".tmp")
+        for name in files_after
+    )
+
+
+async def test_live_jellyfin_disk_full_upload_leaves_original_untouched(
+    tmp_path: Path,
+) -> None:
+    _ensure_image()
+    _ensure_plugin_built()
+    root = tmp_path / "quota-jellyfin"
+    config_dir = root / "config"
+    cache_dir = root / "cache"
+    media_root = root / "media"
+    plugins_dir = config_dir / "plugins"
+    cache_dir.mkdir(parents=True)
+    plugins_dir.mkdir(parents=True)
+    (media_root / "Movies").mkdir(parents=True)
+    shutil.copytree(PLUGIN_DIST, plugins_dir / "Enhancia")
+    seed = root / "quota-seed.mkv"
+    make_tiny_mkv(seed, duration=1.0)
+    container = f"enhancia-jellyfin-quota-{uuid.uuid4().hex[:8]}"
+    port = _free_port()
+    run_args = [
+        "run",
+        "-d",
+        "--name",
+        container,
+        "-p",
+        f"127.0.0.1:{port}:8096",
+        "-v",
+        f"{config_dir}:/config",
+        "-v",
+        f"{cache_dir}:/cache",
+        "-v",
+        f"{media_root}:/media",
+        "--tmpfs",
+        "/media/Movies/Quota:rw,size=128k,mode=1777",
+    ]
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        run_args += ["--user", f"{os.getuid()}:{os.getgid()}"]
+    run_args.append(JELLYFIN_IMAGE)
+    _run_docker(*run_args)
+    url = f"http://127.0.0.1:{port}"
+    try:
+        _run_docker("exec", "-u", "0", container, "mkdir", "-p", QUOTA_CONTAINER_DIR)
+        _run_docker("cp", str(seed), f"{container}:/tmp/quota-seed.mkv")
+        _run_docker(
+            "exec",
+            "-u",
+            "0",
+            container,
+            "cp",
+            "/tmp/quota-seed.mkv",
+            f"{QUOTA_CONTAINER_DIR}/{QUOTA_MOVIE}.mkv",
+        )
+        _run_docker("exec", "-u", "0", container, "rm", "/tmp/quota-seed.mkv")
+        _run_docker(
+            "exec", "-u", "0", container, "chmod", "-R", "a+rwX", "/media/Movies/Quota"
+        )
+        with httpx.Client(base_url=url, timeout=30.0) as client:
+            api_key, _user_id = _bootstrap_jellyfin(client)
+            headers = {"Authorization": f'MediaBrowser Token="{api_key}"'}
+            add_library = client.post(
+                "/Library/VirtualFolders",
+                params={"name": "Movies", "collectionType": "movies"},
+                headers=headers,
+                json={
+                    "LibraryOptions": {
+                        "Enabled": True,
+                        "EnableInternetProviders": False,
+                        "SaveLocalMetadata": False,
+                        "EnableRealtimeMonitor": True,
+                        "PathInfos": [{"Path": "/media/Movies"}],
+                    }
+                },
+            )
+            assert add_library.status_code == 204, add_library.text
+            refresh = client.post("/Library/Refresh", headers=headers)
+            assert refresh.status_code == 204, refresh.text
+            by_name = _wait_item_names(
+                client, headers, [QUOTA_MOVIE], timeout=40.0
+            )
+            item_id = str(by_name[QUOTA_MOVIE]["Id"])
+
+        original_path = f"{QUOTA_CONTAINER_DIR}/{QUOTA_MOVIE}.mkv"
+        original_sha = _container_sha256(container, original_path)
+        assert _container_files(container, QUOTA_CONTAINER_DIR) == [
+            f"{QUOTA_MOVIE}.mkv"
+        ]
+        oversized = b"space-check-" * 80_000
+        normal = httpx.post(
+            f"{url}/Enhancia/Upload/{item_id}",
+            params={
+                "filename": f"{QUOTA_MOVIE} - Enhanced (Upscale).mkv",
+                "uploadId": "quota-full",
+            },
+            headers={**headers, "Content-Type": "application/octet-stream"},
+            content=oversized,
+            timeout=30.0,
+        )
+        assert normal.status_code in (500, 507), normal.text
+        assert "write" in normal.text.lower() or "space" in normal.text.lower()
+        assert _wait_container_files(
+            container, QUOTA_CONTAINER_DIR, [f"{QUOTA_MOVIE}.mkv"]
+        ) == [f"{QUOTA_MOVIE}.mkv"]
+        assert _container_sha256(container, original_path) == original_sha
+
+        rename = httpx.post(
+            f"{url}/Enhancia/Upload/{item_id}",
+            params={
+                "filename": f"{QUOTA_MOVIE}.mkv",
+                "uploadId": "quota-full-rename",
+                "originalFilename": f"{QUOTA_MOVIE} - Original.mkv",
+            },
+            headers={**headers, "Content-Type": "application/octet-stream"},
+            content=oversized,
+            timeout=30.0,
+        )
+        assert rename.status_code in (500, 507), rename.text
+        assert _wait_container_files(
+            container, QUOTA_CONTAINER_DIR, [f"{QUOTA_MOVIE}.mkv"]
+        ) == [f"{QUOTA_MOVIE}.mkv"]
+        assert _container_sha256(container, original_path) == original_sha
+    finally:
+        _run_docker("rm", "-f", container, check=False, timeout=60.0)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_live_jellyfin_rename_recovers_crashes_via_journal(
+    live_jellyfin: LiveJellyfin,
+) -> None:
+    pending_dir = live_jellyfin.config_dir / "data" / "enhancia" / "pending"
+
+    async def crash_upload(
+        item_id: str,
+        filename: str,
+        upload_id: str,
+        content: bytes,
+        original_filename: str,
+    ) -> None:
+        try:
+            response = await asyncio.to_thread(
+                live_jellyfin.upload,
+                item_id,
+                filename,
+                upload_id,
+                content,
+                original_filename=original_filename,
+            )
+        except httpx.HTTPError:
+            return
+        raise AssertionError(
+            f"expected plugin process to crash for {upload_id}: "
+            f"{response.status_code} {response.text}"
+        )
+
+    # Crash after the filesystem moves, before Jellyfin item migration.
+    name = AUDIT_CRASH_MOVE_MOVIE
+    item_id = live_jellyfin.item_ids[name]
+    movie_dir = live_jellyfin.movie_dir(name)
+    original = live_jellyfin.movie_file(name)
+    original_bytes = original.read_bytes()
+    enhanced = movie_dir / f"{name} - Enhanced (Crash Move).mkv"
+    renamed_original = movie_dir / f"{name} - Original.mkv"
+    enhanced_bytes = b"crash-move-enhanced-" * 1000
+    upload_id = "audit-crash-move"
+    await crash_upload(
+        item_id,
+        enhanced.name,
+        upload_id,
+        enhanced_bytes,
+        renamed_original.name,
+    )
+    assert (pending_dir / f"{upload_id}.json").is_file()
+    _run_docker("restart", live_jellyfin.container)
+    _wait_restarted_jellyfin(live_jellyfin)
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        if (
+            enhanced.is_file()
+            and renamed_original.is_file()
+            and not original.exists()
+            and not (pending_dir / f"{upload_id}.json").exists()
+        ):
+            break
+        await asyncio.sleep(0.25)
+    assert enhanced.read_bytes() == enhanced_bytes
+    assert renamed_original.read_bytes() == original_bytes
+    assert not original.exists()
+    assert not (pending_dir / f"{upload_id}.json").exists()
+    moved_item = _wait_renamed_item(
+        live_jellyfin,
+        name,
+        enhanced.name,
+        renamed_original.name,
+    )
+    moved_item_id = str(moved_item["Id"])
+    assert moved_item_id != item_id
+    assert live_jellyfin.item(item_id).status_code == 404
+    replay = await asyncio.to_thread(
+        live_jellyfin.upload,
+        item_id,
+        enhanced.name,
+        upload_id,
+        b"should-not-overwrite",
+        original_filename=renamed_original.name,
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["itemId"] == moved_item_id
+    assert enhanced.read_bytes() == enhanced_bytes
+
+    # Crash after the marker/index commit but before deleting the old Jellyfin item.
+    name = AUDIT_CRASH_COMMIT_MOVIE
+    item_id = live_jellyfin.item_ids[name]
+    movie_dir = live_jellyfin.movie_dir(name)
+    original = live_jellyfin.movie_file(name)
+    original_bytes = original.read_bytes()
+    enhanced = movie_dir / f"{name} - Enhanced (Crash Commit).mkv"
+    renamed_original = movie_dir / f"{name} - Original.mkv"
+    enhanced_bytes = b"crash-commit-enhanced-" * 1000
+    upload_id = "audit-crash-commit"
+    await crash_upload(
+        item_id,
+        enhanced.name,
+        upload_id,
+        enhanced_bytes,
+        renamed_original.name,
+    )
+    assert (pending_dir / f"{upload_id}.json").is_file()
+    assert (movie_dir / f".enhancia-upload-{upload_id}.json").is_file()
+    _run_docker("restart", live_jellyfin.container)
+    _wait_restarted_jellyfin(live_jellyfin)
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        if (
+            enhanced.is_file()
+            and renamed_original.is_file()
+            and not original.exists()
+            and not (pending_dir / f"{upload_id}.json").exists()
+            and live_jellyfin.item(item_id).status_code == 404
+        ):
+            break
+        await asyncio.sleep(0.25)
+    assert enhanced.read_bytes() == enhanced_bytes
+    assert renamed_original.read_bytes() == original_bytes
+    assert not original.exists()
+    assert not (pending_dir / f"{upload_id}.json").exists()
+    assert live_jellyfin.item(item_id).status_code == 404
+    committed_item = _wait_renamed_item(
+        live_jellyfin,
+        name,
+        enhanced.name,
+        renamed_original.name,
+    )
+    committed_item_id = str(committed_item["Id"])
+    assert committed_item_id != item_id
+    replay = await asyncio.to_thread(
+        live_jellyfin.upload,
+        item_id,
+        enhanced.name,
+        upload_id,
+        b"should-not-overwrite",
+        original_filename=renamed_original.name,
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["itemId"] == committed_item_id
+    assert enhanced.read_bytes() == enhanced_bytes
+    marker = json.loads((movie_dir / f".enhancia-upload-{upload_id}.json").read_text())
+    assert marker["itemId"] == committed_item_id.replace("-", "")
+
+
+async def test_live_jellyfin_source_cache_behavior_after_file_replacement(
+    env: Harness, live_jellyfin: LiveJellyfin, tmp_path: Path
+) -> None:
+    await configure_jellyfin(env, live_jellyfin)
+    item_id = live_jellyfin.item_ids[AUDIT_FAILURE_MOVIE]
+    original = live_jellyfin.movie_file(AUDIT_FAILURE_MOVIE)
+    old_bytes = original.read_bytes()
+    pipeline = await env.create_pipeline(
+        "Cache Probe", [{"worker": "realviformer", "options": {}}]
+    )
+    first = await env.client.post(
+        "/api/items",
+        json={
+            "source": {"type": "jellyfin", "item_id": item_id},
+            "pipeline_id": pipeline["id"],
+            "queue": "normal",
+        },
+    )
+    assert first.status_code == 201, first.text
+    first_item = first.json()
+    await env.wait_item(
+        first_item["id"],
+        lambda entry: entry["status"] in ("queued", "running"),
+        timeout=20.0,
+    )
+    cached = env.library / first_item["source_relpath"]
+    assert cached.read_bytes() == old_bytes
+    await env.client.post(f"/api/items/{first_item['id']}/cancel")
+    await env.wait_status(first_item["id"], "cancelled", timeout=20.0)
+
+    replacement = tmp_path / "replacement.mkv"
+    make_tiny_mkv(replacement, duration=2.5, source="smptebars")
+    new_bytes = replacement.read_bytes()
+    assert new_bytes != old_bytes
+    os.replace(replacement, original)
+    headers = live_jellyfin.auth_headers()
+    with httpx.Client(base_url=live_jellyfin.url, timeout=10.0) as client:
+        client.post("/Library/Refresh", headers=headers)
+        deadline = time.monotonic() + 25.0
+        new_size = len(new_bytes)
+        while time.monotonic() < deadline:
+            detail = client.get(
+                f"/Items/{item_id}",
+                params={"userId": live_jellyfin.user_id, "Fields": "MediaSources"},
+                headers=headers,
+            )
+            if detail.status_code == 200:
+                sources = detail.json().get("MediaSources") or []
+                if any(
+                    isinstance(source, dict) and source.get("Size") == new_size
+                    for source in sources
+                ):
+                    break
+            time.sleep(0.25)
+        else:
+            raise AssertionError(
+                f"Jellyfin did not observe replaced media size {new_size}: {detail.text}"
+            )
+
+    second = await env.client.post(
+        "/api/items",
+        json={
+            "source": {"type": "jellyfin", "item_id": item_id},
+            "pipeline_id": pipeline["id"],
+            "queue": "normal",
+        },
+    )
+    assert second.status_code == 201, second.text
+    second_item = second.json()
+    assert second_item["source_relpath"] != first_item["source_relpath"]
+    assert second_item["status"] == "downloading"
+    await env.wait_item(
+        second_item["id"],
+        lambda entry: entry["status"] in ("queued", "running"),
+        timeout=20.0,
+    )
+    refreshed = env.library / second_item["source_relpath"]
+    assert refreshed.read_bytes() == new_bytes
+    assert cached.read_bytes() == old_bytes
+    await env.client.post(f"/api/items/{second_item['id']}/cancel")
+    await env.wait_status(second_item["id"], "cancelled", timeout=20.0)

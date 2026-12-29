@@ -298,6 +298,6 @@ async def test_rerun_creates_new_item_with_snapshot_and_unique_output(env: Harne
     assert new_item["id"] != item["id"]
     assert new_item["queue"] == "priority"
     assert new_item["pipeline_snapshot"]["stages"][0]["worker"] == "realviformer"
-    assert new_item["output_relpath"] == "pipe/outputs/film - Enhanced (Pipe) (2).mkv"
+    assert new_item["output_relpath"] == "outputs/pipe/film - Enhanced (Pipe) (2).mkv"
     # Original completed item doesn't block its source.
     assert (await env.client.post(f"/api/items/{item['id']}/rerun", json={})).status_code == 201

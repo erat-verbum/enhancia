@@ -25,6 +25,7 @@ from tests.fake_jellyfin import FakeJellyfin
 
 E2E_JELLYFIN_LIBRARY_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 E2E_JELLYFIN_ITEM_ID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+E2E_JELLYFIN_LARGE_LIBRARY_ID = "cccccccccccccccccccccccccccccccc"
 
 class AutoWorker:
     """Fake worker that copies input to output after a short delay."""
@@ -252,6 +253,36 @@ def main() -> None:
         name="Movie",
         ProductionYear=2021,
     )
+    fake_jellyfin.add_library(
+        E2E_JELLYFIN_LARGE_LIBRARY_ID,
+        "Zzz Large Library",
+        collection_type="mixed",
+    )
+    for index in range(600):
+        if index % 6 == 0:
+            item_type = "Episode"
+            extra = {
+                "SeriesName": "Bulk Show",
+                "ParentIndexNumber": 1,
+                "IndexNumber": index // 6 + 1,
+            }
+        elif index % 6 == 1:
+            item_type = "Video"
+            extra = {}
+        else:
+            item_type = "Movie"
+            extra = {"ProductionYear": 2000 + index % 25}
+        fake_jellyfin.add_item(
+            f"{index + 1000:032x}",
+            jellyfin_media / "Large" / f"Mixed {index:03d}.mkv",
+            name=f"Mixed {index:03d}",
+            library_id=E2E_JELLYFIN_LARGE_LIBRARY_ID,
+            item_type=item_type,
+            DateCreated=(
+                f"2024-{1 + index % 12:02d}-{1 + index % 28:02d}T00:00:00Z"
+            ),
+            **extra,
+        )
 
     fake_ytdlp = root / "fake_ytdlp.py"
     make_fake_ytdlp(fake_ytdlp, library / "sample.mkv")

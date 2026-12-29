@@ -111,7 +111,7 @@ async def test_enhanced_output_filename_and_snapshot_isolation(env):
     )
     env.make_file("folder/Input Film.mkv")
     first = await env.add_local("folder/Input Film.mkv", pipeline["id"])
-    assert first["output_relpath"] == "upscale-4x/outputs/Input Film - Enhanced (Upscale 4x).mkv"
+    assert first["output_relpath"] == "outputs/upscale-4x/Input Film - Enhanced (Upscale 4x).mkv"
     assert first["pipeline_snapshot"]["technical_name"] == "Upscale 4x"
     assert first["pipeline_snapshot"]["display_name"] is None
     assert first["pipeline_snapshot"]["slug"] == "upscale-4x"
@@ -120,7 +120,7 @@ async def test_enhanced_output_filename_and_snapshot_isolation(env):
     explicit = await env.add_local(
         "folder/Input Film.mkv", pipeline["id"], output_name="custom.mkv"
     )
-    assert explicit["output_relpath"] == "upscale-4x/outputs/custom.mkv"
+    assert explicit["output_relpath"] == "outputs/upscale-4x/custom.mkv"
 
     updated = await env.client.put(
         f"/api/pipelines/{pipeline['id']}",
@@ -128,13 +128,13 @@ async def test_enhanced_output_filename_and_snapshot_isolation(env):
     )
     assert updated.status_code == 200, updated.text
     second = await env.add_local("folder/Input Film.mkv", pipeline["id"])
-    assert second["output_relpath"] == "upscale-4x/outputs/Input Film - Enhanced (Upscale 8x).mkv"
+    assert second["output_relpath"] == "outputs/upscale-4x/Input Film - Enhanced (Upscale 8x).mkv"
     assert second["pipeline_snapshot"]["technical_name"] == "Upscale 8x"
     assert second["pipeline_snapshot"]["display_name"] == "Upscale"
 
     # Collision suffix is added after the full enhanced filename.
     third = await env.add_local("folder/Input Film.mkv", pipeline["id"])
-    assert third["output_relpath"] == "upscale-4x/outputs/Input Film - Enhanced (Upscale 8x) (2).mkv"
+    assert third["output_relpath"] == "outputs/upscale-4x/Input Film - Enhanced (Upscale 8x) (2).mkv"
 
     # Rerun uses the item's snapshot technical name, not the edited pipeline.
     await env.wait_status(first["id"], "running")
@@ -150,7 +150,7 @@ async def test_enhanced_output_filename_and_snapshot_isolation(env):
     rerun = await env.client.post(f"/api/items/{first['id']}/rerun")
     assert rerun.status_code == 201, rerun.text
     assert rerun.json()["pipeline_snapshot"]["technical_name"] == "Upscale 4x"
-    assert rerun.json()["output_relpath"] == "upscale-4x/outputs/Input Film - Enhanced (Upscale 4x) (2).mkv"
+    assert rerun.json()["output_relpath"] == "outputs/upscale-4x/Input Film - Enhanced (Upscale 4x) (2).mkv"
 
 
 def test_enhanced_output_filename_sanitizes_and_limits():

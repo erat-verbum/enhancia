@@ -59,7 +59,7 @@ async def test_library_rename_updates_references_and_never_overwrites(env: Harne
     )
     assert renamed_output.status_code == 200, renamed_output.text
     new_output_rel = renamed_output.json()["relpath"]
-    assert new_output_rel.endswith("/outputs/renamed-output.mkv")
+    assert new_output_rel == "outputs/manage/renamed-output.mkv"
     state = await env.get_state()
     updated_item = next(i for i in state["items"] if i["id"] == item["id"])
     assert updated_item["output_relpath"] == new_output_rel

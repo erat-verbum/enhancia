@@ -21,7 +21,7 @@ async def test_upload_item_accepts_custom_source_name_and_collision_suffix(env: 
     item = first.json()
     assert item["source_relpath"] == "uploads/My Upload.mkv"
     assert item["label"] == "My Upload.mkv"
-    assert item["output_relpath"] == "named-upload/outputs/My Upload - Enhanced (Named Upload).mkv"
+    assert item["output_relpath"] == "outputs/named-upload/My Upload - Enhanced (Named Upload).mkv"
     assert (env.library / "uploads" / "My Upload.mkv").read_bytes() == b"upload-bytes"
     assert not (env.library / "uploads" / "camera-original.mkv").exists()
 
@@ -65,7 +65,7 @@ async def test_url_item_accepts_custom_source_name(env: Harness):
     item = response.json()
     assert item["source_relpath"] == "downloads/My URL Clip.mkv"
     assert item["label"] == "My URL Clip.mkv"
-    assert item["output_relpath"] == "named-url/outputs/My URL Clip - Enhanced (Named URL).mkv"
+    assert item["output_relpath"] == "outputs/named-url/My URL Clip - Enhanced (Named URL).mkv"
     job = await active_job_for_item(env, "realviformer", item)
     assert (env.library / "downloads" / "My URL Clip.mkv").read_bytes() == b"fake-download"
     env.workers["realviformer"].complete_job(job)
